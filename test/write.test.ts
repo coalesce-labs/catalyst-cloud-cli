@@ -573,3 +573,77 @@ describe("ask raise --gates-pr (CTC-5044)", () => {
     expect(server.writes).toHaveLength(0);
   });
 });
+
+// CTC-11996 — a person or seat on the keyless login edits a ticket and links two tickets through the
+// agent proxy, with no personal key: `write edit` and `write relation` read their routes from the table.
+describe("write edit and write relation (CTC-11996)", () => {
+  const PROJECT_UUID = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d";
+  test("edit posts each field to the contract's issue-edit path; a name goes as a name, an id as an id", async () => {
+    expect(
+      await main(
+        ["write", "edit", "ENG-1", "--description", "new body", "--priority", "2", "--project", "Alpha", "--milestone", PROJECT_UUID, "--cycle", "current"],
+        ctx,
+      ),
+    ).toBe(0);
+    expect(server.writes).toHaveLength(1);
+    expect(server.writes[0]!.path).toBe(`${FIXTURE_ROUTE_PREFIX}/issue-edit`);
+    expect(server.writes[0]!.body).toEqual({
+      issueId: "lin-eng-1",
+      description: "new body",
+      priority: 2,
+      projectName: "Alpha",
+      projectMilestoneId: PROJECT_UUID,
+      cycle: "current",
+    });
+    expect(ctx.out.join("\n")).toMatch(/^edit: ok/);
+
+    expect(await main(["write", "edit", "ENG-1", "--project", PROJECT_UUID, "--milestone", "M1", "--cycle", PROJECT_UUID, "--priority", "0"], makeCtx(home))).toBe(0);
+    expect(server.writes[1]!.body).toEqual({ issueId: "lin-eng-1", projectId: PROJECT_UUID, projectMilestoneName: "M1", cycleId: PROJECT_UUID, priority: 0 });
+  });
+
+  test("edit --stdin reads the description; each bad form refuses before any write", async () => {
+    const c = makeCtx(home);
+    expect(await main(["write", "edit", "ENG-1", "--stdin", "--json"], c, { write: { readStdin: async () => "from stdin\n" } })).toBe(0);
+    expect(server.writes[0]!.body).toEqual({ issueId: "lin-eng-1", description: "from stdin" });
+    expect(JSON.parse(c.out.join("\n"))).toMatchObject({ id: "lin-issue-edit-1" });
+    const refusals: string[][] = [
+      ["write", "edit", "ENG-1"],
+      ["write", "edit"],
+      ["write", "edit", "ENG-1", "--priority", "5"],
+      ["write", "edit", "ENG-1", "--priority", "x"],
+      ["write", "edit", "ENG-1", "--cycle", "next"],
+      ["write", "edit", "ENG-1", "--description", "  "],
+      ["write", "edit", "ENG-1", "--project", " "],
+    ];
+    for (const argv of refusals) expect(await main(argv, makeCtx(home))).toBe(1);
+    expect(await main(["write", "edit", "ENG-1", "--stdin", "--description", "x"], makeCtx(home), { write: { readStdin: async () => "y" } })).toBe(1);
+    expect(await main(["write", "edit", "ENG-1", "--stdin"], makeCtx(home), { write: { readStdin: async () => "\n" } })).toBe(1);
+    expect(server.writes).toHaveLength(1);
+  });
+
+  test("relation --blocked-by posts both resolved ids and the type; already-exists prints as such", async () => {
+    expect(await main(["write", "relation", "ENG-1", "--blocked-by", "ENG-2"], ctx)).toBe(0);
+    expect(server.writes[0]!.path).toBe(`${FIXTURE_ROUTE_PREFIX}/issue-relation`);
+    expect(server.writes[0]!.body).toEqual({ issueId: "lin-eng-1", relatedIssueId: "lin-eng-2", type: "blocked-by" });
+    for (const type of ["blocks", "related"]) {
+      expect(await main(["write", "relation", "ENG-1", `--${type}`, "ENG-3"], makeCtx(home))).toBe(0);
+      expect(server.writes.at(-1)!.body).toEqual({ issueId: "lin-eng-1", relatedIssueId: "lin-eng-3", type });
+    }
+    server.agentWriteReply = (name) => (name === "issue-relation" ? { status: 200, body: { outcome: "already-exists", relationId: "r-1" } } : undefined);
+    const c = makeCtx(home);
+    expect(await main(["write", "relation", "ENG-1", "--blocked-by", "ENG-2"], c)).toBe(0);
+    expect(c.out.join("\n")).toBe("relation: already-exists");
+  });
+
+  test("relation needs exactly one link flag, and a refused link fails", async () => {
+    expect(await main(["write", "relation", "ENG-1"], makeCtx(home))).toBe(1);
+    expect(await main(["write", "relation", "ENG-1", "--blocks", "ENG-2", "--related", "ENG-3"], makeCtx(home))).toBe(1);
+    expect(await main(["write", "relation", "--blocks", "ENG-2"], makeCtx(home))).toBe(1);
+    expect(server.writes).toHaveLength(0);
+    server.agentWriteReply = (name) =>
+      name === "issue-relation" ? { status: 403, body: { outcome: "rejected", refusedBy: "tenant-fence", reason: "ENG-2 is not in this workspace" } } : undefined;
+    const c = makeCtx(home);
+    expect(await main(["write", "relation", "ENG-1", "--blocks", "ENG-2"], c)).toBe(2);
+    expect(c.err.join("\n")).toMatch(/403|not in this workspace|rejected/);
+  });
+});
