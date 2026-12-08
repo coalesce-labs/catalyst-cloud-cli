@@ -293,7 +293,7 @@ export const FLAG_TABLES: Record<string, FlagTable> = {
     body: { value: true, help: "comment: the body text" },
     stdin: {
       value: false,
-      help: "comment: read the body from stdin; create: read the description from stdin",
+      help: "comment: read the body from stdin; create, edit: read the description from stdin",
     },
     parent: { value: true, help: "comment: reply under this comment id" },
     bookkeeping: {
@@ -324,14 +324,20 @@ export const FLAG_TABLES: Record<string, FlagTable> = {
     title: { value: true, help: "create/attachment/session: title" },
     description: {
       value: true,
-      help: "create: the ticket description (markdown)",
+      help: "create, edit: the ticket description (markdown)",
     },
     label: {
       value: true,
       repeat: true,
       help: "create: label name or id (repeatable)",
     },
-    priority: { value: true, help: "create: Linear priority 0-4" },
+    priority: { value: true, help: "create, edit: Linear priority 0-4 (0 none, 1 urgent, 2 high, 3 medium, 4 low)" },
+    project: { value: true, help: "edit: move the ticket to this project (name or id)" },
+    milestone: { value: true, help: "edit: set the project milestone (name or id)" },
+    cycle: { value: true, help: 'edit: "current" or a cycle id' },
+    blocks: { value: true, help: "relation: the ticket this one blocks" },
+    "blocked-by": { value: true, help: "relation: the ticket this one waits on" },
+    related: { value: true, help: "relation: a ticket to link as related" },
     comment: {
       value: true,
       help: "reaction: react to this comment id instead of the ticket",
@@ -716,7 +722,7 @@ export const VERB_USAGE: Record<string, string> = {
   watch:
     "watch [--team K] [--ticket T]... [--project P] [--exec CMD] [--cursor-file <path>] [--from cursor|head]",
   write:
-    "write <comment <ticket> --body|--stdin [--parent] [--bookkeeping] [--as-user] | state <ticket> --slot|--state-id|--state-type | label <ticket> --add... --remove... | create --team --title [--description|--stdin] [--label] [--priority] | reaction <ticket>|--comment <id> --emoji <e> | attachment <ticket> --title --url | session <ticket> [--title] [--plan-file] [--activity]>",
+    "write <comment <ticket> --body|--stdin [--parent] [--bookkeeping] [--as-user] | state <ticket> --slot|--state-id|--state-type | label <ticket> --add... --remove... | create --team --title [--description|--stdin] [--label] [--priority] | edit <ticket> [--description|--stdin] [--priority] [--project] [--milestone] [--cycle] | relation <ticket> --blocks|--blocked-by|--related <ticket> | reaction <ticket>|--comment <id> --emoji <e> | attachment <ticket> --title --url | session <ticket> [--title] [--plan-file] [--activity]>",
   ask: "ask <raise --team --title [--context] [--option]... [--default] --blocks <ticket>...|--nothing-to-block [--ask-key] [--gates-pr <n>... --released-by <letter>... [--gates-label hold|hold:preview]... [--gates-repo <owner/name>]] | accept <askTicket> --answer <commentId> --role <role> | answer <askTicket> --proxy --quote <owner's exact words> [--option <letter>] --said-in <session or channel id> [--said-at <ISO-8601 time>] [--role <role>] | proxy [status|on|off] | disown <askTicket> | list [--anyone]> [--json]",
   ready: "ready [--onboarding] [--local-sync] [--json] [--offline]",
   accounts: "accounts [--all] [--json]",

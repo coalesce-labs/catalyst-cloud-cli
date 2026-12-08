@@ -238,7 +238,7 @@ export function usageText(): string {
     "  catalyst events wait-for [--repo O/N] [--ref O/N:BRANCH] [--pr O/N#N] [--session T/PHASE#N] [--to me] [--type pr.*] [--timeout SECONDS]   (one connection; nothing printed until a match)",
     "  catalyst explain <ticket> | history <ticket> | running [--ticket T --phase P] | queue [--team K]",
     "  catalyst watch [--team K] [--ticket T]... [--project P] [--exec CMD]",
-    "  catalyst write <comment|state|label|create|reaction|attachment|session> ...",
+    "  catalyst write <comment|state|label|create|edit|relation|reaction|attachment|session> ...",
     "  catalyst ask <raise|accept|answer --proxy|proxy [status|on|off]|disown|list> ...",
     "  catalyst release <ticket> --because <what changed> [--retry-unchanged] [--dry-run] | release --class <c> --team <K> ...",
     "  catalyst environment [read] | environment propose --file <path>|--stdin | environment approve   (your workspace; changes only through catalyst.toml in its config repository; needs login)",
