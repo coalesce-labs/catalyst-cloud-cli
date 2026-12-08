@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.54
+
+`catalyst write edit <ticket>` changes an existing ticket. Like `write comment` and `write create`, the change is made by the Catalyst app. Give at least one of `--description <text>` (or `--stdin` to read the description from standard input), `--priority <0-4>` (0 none, 1 urgent, 2 high, 3 medium, 4 low), `--project <name or id>`, `--milestone <name or id>` and `--cycle current` or `--cycle <id>`. A blank value, a priority outside 0 to 4, or `--description` together with `--stdin` is refused before anything is sent.
+
+`catalyst write relation <ticket>` links two tickets. Pass exactly one of `--blocks <other>`, `--blocked-by <other>` or `--related <other>`; `catalyst write relation ENG-1 --blocks ENG-2` reads "ENG-1 blocks ENG-2". It prints `relation: succeeded`, or `relation: already-exists` when the two tickets were already linked that way.
+
+On a Catalyst Cloud that does not offer these commands yet, they stop with an error and write nothing.
+
 ## 0.16.53
 
 `catalyst ask list` now reads only your own asks when you are connected as yourself with a matched Linear identity, so a status bar or prompt that runs it every few minutes no longer reads every ticket in your workspace. The asks, their order and the `--json` output (`scope`, and each ask's `identifier`, `title`, `state`, `blocks`, `score` and `assigneeId`) are the same as before. `--anyone`, an unmatched identity and the workspace's shared key still read every ticket, and so does a Catalyst Cloud that does not offer the narrower read. A server error on the narrower read, or a refusal of it (a 400, 403 or 422, or a 409 for any reason other than the different Linear identity described below), is reported with its status, not retried with the full read.
