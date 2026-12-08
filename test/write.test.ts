@@ -610,13 +610,26 @@ describe("write edit and write relation (CTC-11996)", () => {
       ["write", "edit", "ENG-1"],
       ["write", "edit"],
       ["write", "edit", "ENG-1", "--priority", "5"],
+      ["write", "edit", "ENG-1", "--priority=-1"],
       ["write", "edit", "ENG-1", "--priority", "x"],
       ["write", "edit", "ENG-1", "--cycle", "next"],
       ["write", "edit", "ENG-1", "--description", "  "],
       ["write", "edit", "ENG-1", "--project", " "],
     ];
     for (const argv of refusals) expect(await main(argv, makeCtx(home))).toBe(1);
-    expect(await main(["write", "edit", "ENG-1", "--stdin", "--description", "x"], makeCtx(home), { write: { readStdin: async () => "y" } })).toBe(1);
+    let stdinRead = false;
+    expect(
+      await main(["write", "edit", "ENG-1", "--stdin", "--description", "x"], makeCtx(home), {
+        write: {
+          readStdin: async () => {
+            stdinRead = true;
+            return "y";
+          },
+        },
+      }),
+    ).toBe(1);
+    expect(stdinRead).toBe(false);
+    for (const blank of ["", " "]) expect(await main(["write", "edit", "ENG-1", `--priority=${blank}`], makeCtx(home))).toBe(1);
     expect(await main(["write", "edit", "ENG-1", "--stdin"], makeCtx(home), { write: { readStdin: async () => "\n" } })).toBe(1);
     expect(server.writes).toHaveLength(1);
   });

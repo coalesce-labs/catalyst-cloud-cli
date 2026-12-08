@@ -235,7 +235,12 @@ async function runWrite(args: ParsedArgs, ctx: Ctx, deps: WriteDeps): Promise<nu
       // CTC-11996 — edit an existing ticket's description, priority, project, milestone or cycle as the
       // app actor. The route sets values and never clears them.
       const ticket = needTicket(rest, "edit <ticket>");
-      const fields = editFields(args, flagBool(args, "stdin") ? (await (deps.readStdin ?? readStdin)()).trimEnd() : undefined);
+      const fromStdin = flagBool(args, "stdin");
+      // Refuse the conflicting pair before reading stdin, so a terminal never waits for EOF to hear it.
+      if (fromStdin && flagString(args, "description") !== undefined) {
+        throw new UsageError("write edit takes --description <text> or --stdin, not both");
+      }
+      const fields = editFields(args, fromStdin ? (await (deps.readStdin ?? readStdin)()).trimEnd() : undefined);
       const issue = await resolveIssue(api, ticket);
       result = await postAgent(api, doc, "issue-edit", { issueId: issue.id, ...fields });
       break;
@@ -308,7 +313,10 @@ export function editFields(args: ParsedArgs, stdinDescription?: string): Record<
     if (!description.trim()) throw new UsageError("write edit --description needs text");
     fields.description = description;
   }
-  if (flagString(args, "priority") !== undefined) {
+  const priorityText = flagString(args, "priority");
+  if (priorityText !== undefined) {
+    // Number("") and Number(" ") are 0, which would send "none" for a missing operand.
+    if (!priorityText.trim()) throw new UsageError("write edit --priority needs a number 0-4");
     const priority = flagInt(args, "priority", -1);
     if (!Number.isInteger(priority) || priority < 0 || priority > 4) {
       throw new UsageError("write edit --priority takes 0-4 (0 none, 1 urgent, 2 high, 3 medium, 4 low)");
