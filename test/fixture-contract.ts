@@ -67,6 +67,8 @@ export function buildFixtureContract(): TenantContract {
       route("POST", "session", true),
       route("POST", "reaction", true),
       route("POST", "issue-create", true),
+      route("POST", "issue-edit", true),
+      route("POST", "issue-relation", true),
       route("GET", "linear/read", false),
       route("POST", "ticket-release", true),
       route("POST", "ticket-release-class", true),

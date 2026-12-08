@@ -84,7 +84,8 @@ export function firstStateOfType(states: WorkflowState[], teamId: string, type: 
   return hit;
 }
 
-// The shape the mirror refuses in `labelIds` (CTC-5566): Linear label ids are UUIDs.
+// The shape the mirror refuses in `labelIds` (CTC-5566): Linear label ids are UUIDs. The same shape
+// tells an id from a name for `write edit --project|--milestone|--cycle` (CTC-11996).
 const LABEL_ID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** CTC-5871 — `--label`/`--add`/`--remove` values split for the route: a UUID goes in labelIds and every
@@ -156,7 +157,7 @@ export async function cmdWrite(args: ParsedArgs, ctx: Ctx, deps: WriteDeps = {})
 
 async function runWrite(args: ParsedArgs, ctx: Ctx, deps: WriteDeps): Promise<number> {
   const [sub, ...rest] = positionals(args);
-  if (!sub) throw new UsageError("write needs a subcommand: comment | state | label | create | reaction | attachment | session");
+  if (!sub) throw new UsageError("write needs a subcommand: comment | state | label | create | edit | relation | reaction | attachment | session");
   const cfg = requireConfig(ctx);
   const { doc } = await loadContract(ctx, cfg);
   const api = apiClient(cfg, ctx);
@@ -230,6 +231,31 @@ async function runWrite(args: ParsedArgs, ctx: Ctx, deps: WriteDeps): Promise<nu
       });
       break;
     }
+    case "edit": {
+      // CTC-11996 — edit an existing ticket's description, priority, project, milestone or cycle as the
+      // app actor. The route sets values and never clears them.
+      const ticket = needTicket(rest, "edit <ticket>");
+      const fromStdin = flagBool(args, "stdin");
+      // Refuse the conflicting pair before reading stdin, so a terminal never waits for EOF to hear it.
+      if (fromStdin && flagString(args, "description") !== undefined) {
+        throw new UsageError("write edit takes --description <text> or --stdin, not both");
+      }
+      const fields = editFields(args, fromStdin ? (await (deps.readStdin ?? readStdin)()).trimEnd() : undefined);
+      const issue = await resolveIssue(api, ticket);
+      result = await postAgent(api, doc, "issue-edit", { issueId: issue.id, ...fields });
+      break;
+    }
+    case "relation": {
+      // CTC-11996 — link two tickets: `<ticket> --blocks <other>` reads "ticket blocks other".
+      const ticket = needTicket(rest, "relation <ticket> --blocks|--blocked-by|--related <other>");
+      const given = RELATION_FLAGS.filter((flag) => flagString(args, flag) !== undefined);
+      if (given.length !== 1) throw new UsageError("write relation needs exactly one of --blocks <ticket>, --blocked-by <ticket> or --related <ticket>");
+      const type = given[0]!;
+      const issue = await resolveIssue(api, ticket);
+      const related = await resolveIssue(api, flagString(args, type)!);
+      result = await postAgent(api, doc, "issue-relation", { issueId: issue.id, relatedIssueId: related.id, type });
+      break;
+    }
     case "reaction": {
       const emoji = flagString(args, "emoji");
       if (!emoji) throw new UsageError("write reaction needs --emoji <e>");
@@ -272,6 +298,53 @@ async function runWrite(args: ParsedArgs, ctx: Ctx, deps: WriteDeps): Promise<nu
   return 0;
 }
 
+const RELATION_FLAGS = ["blocks", "blocked-by", "related"] as const;
+
+/** CTC-11996 — the issue-edit body fields from `write edit`'s flags. An id-shaped value goes in the id
+ *  field and anything else in the name field, for the mirror to resolve. At least one field is needed. */
+export function editFields(args: ParsedArgs, stdinDescription?: string): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  const description = flagString(args, "description");
+  if (stdinDescription !== undefined) {
+    if (description !== undefined) throw new UsageError("write edit takes --description <text> or --stdin, not both");
+    if (!stdinDescription) throw new UsageError("write edit --stdin read an empty description");
+    fields.description = stdinDescription;
+  } else if (description !== undefined) {
+    if (!description.trim()) throw new UsageError("write edit --description needs text");
+    fields.description = description;
+  }
+  const priorityText = flagString(args, "priority");
+  if (priorityText !== undefined) {
+    // Number("") and Number(" ") are 0, which would send "none" for a missing operand.
+    if (!priorityText.trim()) throw new UsageError("write edit --priority needs a number 0-4");
+    const priority = flagInt(args, "priority", -1);
+    if (!Number.isInteger(priority) || priority < 0 || priority > 4) {
+      throw new UsageError("write edit --priority takes 0-4 (0 none, 1 urgent, 2 high, 3 medium, 4 low)");
+    }
+    fields.priority = priority;
+  }
+  const project = flagString(args, "project");
+  if (project !== undefined) {
+    if (!project.trim()) throw new UsageError("write edit --project needs a name or id");
+    fields[LABEL_ID_SHAPE.test(project) ? "projectId" : "projectName"] = project.trim();
+  }
+  const milestone = flagString(args, "milestone");
+  if (milestone !== undefined) {
+    if (!milestone.trim()) throw new UsageError("write edit --milestone needs a name or id");
+    fields[LABEL_ID_SHAPE.test(milestone) ? "projectMilestoneId" : "projectMilestoneName"] = milestone.trim();
+  }
+  const cycle = flagString(args, "cycle");
+  if (cycle !== undefined) {
+    if (cycle === "current") fields.cycle = "current";
+    else if (LABEL_ID_SHAPE.test(cycle)) fields.cycleId = cycle;
+    else throw new UsageError('write edit --cycle takes "current" or a cycle id');
+  }
+  if (Object.keys(fields).length === 0) {
+    throw new UsageError("write edit needs at least one of --description <text>, --stdin, --priority <0-4>, --project <name|id>, --milestone <name|id> or --cycle current|<id>");
+  }
+  return fields;
+}
+
 function needTicket(rest: string[], usage: string): string {
   const t = rest[0];
   if (!t) throw new UsageError(`write ${usage}`);
@@ -279,6 +352,9 @@ function needTicket(rest: string[], usage: string): string {
 }
 
 function describeWrite(sub: string, result: unknown): string {
+  // CTC-11996 — issue-relation answers an outcome, `already-exists` when the link was there before.
+  const outcome = result && typeof result === "object" ? (result as { outcome?: unknown }).outcome : undefined;
+  if (sub === "relation" && typeof outcome === "string") return `relation: ${outcome}`;
   const id = result && typeof result === "object" ? (result as { id?: unknown; commentId?: unknown; issueId?: unknown }).id ?? (result as { commentId?: unknown }).commentId ?? (result as { issueId?: unknown }).issueId : undefined;
   return `${sub}: ok${id ? ` (${String(id)})` : ""}`;
 }
