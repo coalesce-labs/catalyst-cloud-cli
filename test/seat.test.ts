@@ -1,5 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { parseArgs } from "../src/args";
 import { cmdSeat, seatStateFor, seatStatePath, type SeatState } from "../src/seat";
@@ -199,6 +199,45 @@ describe("seat checkout", () => {
     expect(JSON.parse(readFileSync(path, "utf8")).expiresAtMs).toBe(ENDS + 1);
   });
 
+  test("an unreadable state file is an error, never an empty state, and is left as it was", async () => {
+    for (const text of ["{not json", JSON.stringify({ sessionId: "x" })]) {
+      const { ctx, calls } = seatCtx({});
+      const path = seedState(ctx);
+      writeFileSync(path, text);
+      await expect(run(ctx, ["checkout", "--provider", "claude"])).rejects.toThrow(/cannot be used: it is not (JSON|a seat record)/);
+      expect(calls).toHaveLength(0);
+      expect(readFileSync(path, "utf8")).toBe(text);
+    }
+  });
+
+  test("a state directory that cannot be used stops the checkout before any hold is asked for", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    const file = join(ctx.home, "not-a-dir");
+    writeFileSync(file, "x");
+    ctx.env.XDG_STATE_HOME = file;
+    await expect(run(ctx, ["checkout", "--provider", "claude"])).rejects.toThrow(/seat state directory .* is not usable.*Nothing was asked for/);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a granted hold whose save fails still prints its ids and how to release it, and leaves no temp file", async () => {
+    let path = "";
+    const grant = issued();
+    const { ctx } = seatCtx({
+      // The state path turns into a directory after the hold is granted: the rename then fails.
+      "POST /api/v1/agent/credential-checkout": () => {
+        mkdirSync(path, { recursive: true });
+        return grant();
+      },
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    path = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    expect(await run(ctx, ["checkout", "--provider", "claude"])).toBe(3);
+    expect(ctx.out.join("\n")).toMatch(/issued claude account claude-2 \(slot-b\): session [0-9a-f-]+, hold hold-1/);
+    expect(ctx.err.join("\n")).toMatch(/the hold was granted but .* could not record it .*catalyst seat release --session-id [0-9a-f-]+, or it lapses at 2026-12-12T01:00:00\.000Z/);
+    expect(printed(ctx)).not.toContain(SECRET);
+    expect(readdirSync(dirname(path)).filter((f) => f.endsWith(".tmp") || f.endsWith(".lock"))).toEqual([]);
+  });
+
   test("a lapsed hold in the state does not block a new checkout", async () => {
     const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
     seedState(ctx, { expiresAtMs: NOW - 1 });
@@ -248,11 +287,14 @@ describe("seat preview", () => {
     expect(calls.some((c) => c.method === "POST")).toBe(false);
   });
 
-  test("sends the live session so the preview applies its renew rule", async () => {
+  test("follows checkout's session rule: only an explicit session is sent, and another live hold is refused", async () => {
     const { ctx, calls } = seatCtx({ "GET /api/v1/coding-accounts/explain": explain({ outcome: "renew" }), "GET /api/v1/coding-accounts": accounts });
     seedState(ctx);
-    expect(await run(ctx, ["preview", "--provider", "claude"])).toBe(0);
+    await expect(run(ctx, ["preview", "--provider", "claude"])).rejects.toThrow(/already holds claude-2 \(slot-b\) for session sess-1/);
+    expect(calls).toHaveLength(0);
+    expect(await run(ctx, ["preview", "--provider", "claude", "--session-id", "sess-1"])).toBe(0);
     expect(calls[0]!.query.get("sessionId")).toBe("sess-1");
+    expect(ctx.out).toEqual(["would renew claude account claude-1 (slot-a): chance 40%, used 5h 12%, 7d 30%"]);
   });
 
   test("a named account the cloud refuses exits non-zero with its reason", async () => {
@@ -269,6 +311,18 @@ describe("seat preview", () => {
     const { ctx } = seatCtx({ "GET /api/v1/coding-accounts/explain": explain(), "GET /api/v1/coding-accounts": accounts });
     expect(await run(ctx, ["preview", "--provider", "claude", "--account", "claude-4"])).toBe(2);
     expect(ctx.out).toEqual(["would refuse claude account claude-4 (slot-d): account_slot_unavailable: walled"]);
+    const json = seatCtx({ "GET /api/v1/coding-accounts/explain": explain(), "GET /api/v1/coding-accounts": accounts });
+    expect(await cmdSeat(parseArgs(["seat", "preview", "--provider", "claude", "--account", "claude-4", "--key-env", "SEAT_KEY", "--json"]), json.ctx)).toBe(2);
+    expect(JSON.parse(json.ctx.out[0]!)).toMatchObject({
+      outcome: "refuse",
+      wouldIssue: false,
+      refusedReason: "account_slot_unavailable",
+      refusedDetail: "walled",
+      candidate: null,
+      accountSlot: "slot-d",
+      label: "claude-4",
+      namedAccountSlot: "slot-d",
+    });
     const ok = seatCtx({ "GET /api/v1/coding-accounts/explain": explain(), "GET /api/v1/coding-accounts": accounts });
     expect(await run(ok.ctx, ["preview", "--provider", "claude", "--account", "claude-2"])).toBe(0);
     expect(ok.ctx.out).toEqual(["would issue claude account claude-2 (slot-b)"]);
@@ -305,6 +359,12 @@ describe("seat status", () => {
     expect(await run(ctx, ["status", "--all"])).toBe(0);
     expect(calls[0]!.body).toEqual({});
     expect(ctx.out).toEqual(["no live hold for any of your sessions"]);
+  });
+
+  test("a state with no session asks for --session-id or --all instead of listing every hold", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-status": holds([]) });
+    await expect(run(ctx, ["status", "--state", "unused"])).rejects.toThrow(/holds no session; pass --session-id ID .* or --all/);
+    expect(calls).toHaveLength(0);
   });
 
   test("a cloud without the status route says it needs a newer cloud", async () => {
@@ -355,6 +415,33 @@ describe("seat renew and release", () => {
     expect(calls.map((c) => c.path)).toEqual(["/api/v1/agent/credential-status", "/api/v1/agent/credential-release"]);
     expect(ctx.out).toEqual(["already-released claude-1 (slot-a): hold h9, session other"]);
     expect(existsSync(path)).toBe(true);
+  });
+
+  test("release --json prints one JSON result, an empty list included", async () => {
+    const { ctx } = seatCtx({
+      "POST /api/v1/agent/credential-release": () => Response.json({ outcome: "released", accountSlot: "slot-b", holdId: "hold-1" }),
+    });
+    seedState(ctx);
+    expect(await cmdSeat(parseArgs(["seat", "release", "--key-env", "SEAT_KEY", "--json"]), ctx)).toBe(0);
+    expect(ctx.out.map((l) => JSON.parse(l))).toEqual([
+      { sessionId: "sess-1", results: [{ accountSlot: "slot-b", holdId: "hold-1", label: "claude-2", outcome: "released" }] },
+    ]);
+    const none = seatCtx({ "POST /api/v1/agent/credential-status": () => Response.json({ observedAtMs: NOW, holds: [] }) });
+    expect(await cmdSeat(parseArgs(["seat", "release", "--session-id", "gone", "--key-env", "SEAT_KEY", "--json"]), none.ctx)).toBe(0);
+    expect(none.ctx.out.map((l) => JSON.parse(l))).toEqual([{ sessionId: "gone", results: [] }]);
+  });
+
+  test("release keeps a state file that a newer hold replaced while the release was pending", async () => {
+    let path = "";
+    const { ctx } = seatCtx({
+      "POST /api/v1/agent/credential-release": () => {
+        writeFileSync(path, JSON.stringify({ sessionId: "sess-1", provider: "claude", accountSlot: "slot-b", label: "claude-2", holdId: "hold-2", expiresAtMs: ENDS }));
+        return Response.json({ outcome: "released", accountSlot: "slot-b", holdId: "hold-1" });
+      },
+    });
+    path = seedState(ctx);
+    expect(await run(ctx, ["release"])).toBe(0);
+    expect(JSON.parse(readFileSync(path, "utf8")).holdId).toBe("hold-2");
   });
 
   test("a release the cloud rejects names why, exits non-zero and keeps the state", async () => {

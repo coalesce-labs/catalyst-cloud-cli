@@ -10,7 +10,7 @@
 // share a home and name their sessions never collide. `--state NAME` (or CATALYST_SEAT_STATE) picks a
 // file by name; checkout and renew refuse to replace a live hold of another session in it.
 import { randomUUID } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { flagBool, flagString, positionals, type ParsedArgs } from "./args.js";
 import { DEFAULT_BASE_URL, requireConfig, type Ctx } from "./config.js";
@@ -25,7 +25,8 @@ const LAPSING_SOON_MS = 30 * 60_000;
 
 export const SEAT_USAGE =
   "seat <checkout [--provider P [--account LABEL]] [--size big|med] [--stage STAGE] [--harness claude,codex,opencode] [--session-id ID] [--print-credential]" +
-  " | preview [same as checkout] | status [--session-id ID | --all] | renew [--session-id ID --provider P] | release [--session-id ID]>" +
+  " | preview [--provider P [--account LABEL]] [--size big|med] [--stage STAGE] [--harness claude,codex,opencode] [--session-id ID]" +
+  " | status [--session-id ID | --all] | renew [--session-id ID --provider P] [--print-credential] | release [--session-id ID]>" +
   " [--state NAME] [--key-env NAME] [--json]";
 
 /** What the state file keeps: the session and its hold, never the credential. */
@@ -150,17 +151,35 @@ function refuseOtherLiveHold(held: SeatState | null, sessionId: string | undefin
   );
 }
 
+/** A missing file is no state. An unreadable or malformed one is an error: it may record a live
+ *  hold, so it is never treated as empty and overwritten. */
 export function readSeatState(path: string): SeatState | null {
+  let text: string;
   try {
-    const v = JSON.parse(readFileSync(path, "utf8")) as Partial<SeatState>;
-    if (
-      typeof v.sessionId !== "string" ||
-      typeof v.provider !== "string" ||
-      typeof v.accountSlot !== "string" ||
-      typeof v.holdId !== "string" ||
-      typeof v.expiresAtMs !== "number"
-    )
-      return null;
+    text = readFileSync(path, "utf8");
+  } catch (err) {
+    // No file, or no directory to hold one: no state yet. ensureStateDir reports an unusable path.
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return null;
+    throw invalidState(path, err instanceof Error ? err.message : String(err));
+  }
+  let v: Partial<SeatState>;
+  try {
+    v = JSON.parse(text) as Partial<SeatState>;
+  } catch {
+    throw invalidState(path, "it is not JSON");
+  }
+  if (
+    v === null ||
+    typeof v !== "object" ||
+    typeof v.sessionId !== "string" ||
+    typeof v.provider !== "string" ||
+    typeof v.accountSlot !== "string" ||
+    typeof v.holdId !== "string" ||
+    typeof v.expiresAtMs !== "number"
+  )
+    throw invalidState(path, "it is not a seat record");
+  {
     return {
       sessionId: v.sessionId,
       provider: v.provider,
@@ -170,20 +189,86 @@ export function readSeatState(path: string): SeatState | null {
       holdId: v.holdId,
       expiresAtMs: v.expiresAtMs,
     };
-  } catch {
-    return null;
+  }
+}
+
+function invalidState(path: string, why: string): CliError {
+  return new CliError(
+    `the seat state file ${path} cannot be used: ${why}. It may record a live hold, so nothing replaces it; ` +
+      "check it with catalyst seat status --all, then remove the file to start over",
+    "seat-state-invalid",
+  );
+}
+
+/** The state directory exists, is 700 and writable: checked before a hold is asked for, so a hold
+ *  is never granted to a state that cannot record it. */
+function ensureStateDir(path: string): void {
+  const dir = dirname(path);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    accessSync(dir, constants.W_OK);
+  } catch (err) {
+    throw new CliError(
+      `the seat state directory ${dir} is not usable: ${err instanceof Error ? err.message : String(err)}. Nothing was asked for`,
+      "seat-state-dir",
+    );
+  }
+}
+
+const LOCK_WAIT_MS = 5_000;
+const LOCK_STALE_MS = 30_000;
+
+/** One writer per state file: every write and every delete of it runs under `<state>.lock`. */
+function withStateLock<T>(path: string, fn: () => T): T {
+  ensureStateDir(path);
+  const lock = `${path}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      writeFileSync(lock, String(process.pid), { mode: 0o600, flag: "wx" });
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      let age = 0;
+      try {
+        age = Date.now() - statSync(lock).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (age > LOCK_STALE_MS) {
+        rmSync(lock, { force: true });
+        continue;
+      }
+      if (Date.now() > deadline)
+        throw new CliError(
+          `the seat state ${path} is locked by another catalyst seat command (${lock}); try again, or remove the lock if none is running`,
+          "seat-state-locked",
+        );
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    rmSync(lock, { force: true });
   }
 }
 
 function writeSeatState(path: string, state: SeatState): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  chmodSync(dirname(path), 0o700);
-  const tmp = `${path}.${process.pid}.tmp`;
-  // A leftover temp file could carry a looser mode; remove it so `wx` creates a fresh file at 600
-  // before any byte is written.
-  rmSync(tmp, { force: true });
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-  renameSync(tmp, path);
+  withStateLock(path, () => {
+    const tmp = `${path}.${process.pid}.tmp`;
+    // A leftover temp file could carry a looser mode; remove it so `wx` creates a fresh file at 600
+    // before any byte is written. A failed write or rename never leaves the temp file behind.
+    rmSync(tmp, { force: true });
+    try {
+      writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+      renameSync(tmp, path);
+    } catch (err) {
+      rmSync(tmp, { force: true });
+      throw err;
+    }
+  });
 }
 
 // ── shared pieces ────────────────────────────────────────────────────────────────────────────────
@@ -323,27 +408,33 @@ async function issue(
     return refusal(verb, res.body as Refused, ctx);
   const issued = res.body as Issued;
   const label = await labelForSlot(client, issued.accountSlot);
-  writeSeatState(path, {
-    sessionId,
-    provider: issued.provider,
-    ...(issued.credentialProvider ? { credentialProvider: issued.credentialProvider } : {}),
-    accountSlot: issued.accountSlot,
-    label,
-    holdId: issued.holdId,
-    expiresAtMs: issued.expiresAtMs,
-  });
-  if (flagBool(args, "print-credential")) {
-    ctx.stdout(JSON.stringify({ ...issued, sessionId, label }));
-    return 0;
+  let saveError: string | null = null;
+  try {
+    writeSeatState(path, {
+      sessionId,
+      provider: issued.provider,
+      ...(issued.credentialProvider ? { credentialProvider: issued.credentialProvider } : {}),
+      accountSlot: issued.accountSlot,
+      label,
+      holdId: issued.holdId,
+      expiresAtMs: issued.expiresAtMs,
+    });
+  } catch (err) {
+    saveError = err instanceof Error ? err.message : String(err);
   }
-  if (args.json) {
-    ctx.stdout(JSON.stringify(holdSummary(issued, sessionId, label)));
-    return 0;
-  }
-  ctx.stdout(
-    `${issued.outcome} ${issued.provider} account ${name(label, issued.accountSlot)}: session ${sessionId}, hold ${issued.holdId}, ends ${when(issued.expiresAtMs, ctx)}`,
+  // The hold is granted either way, so its ids always print; a failed save says how to release it.
+  if (flagBool(args, "print-credential")) ctx.stdout(JSON.stringify({ ...issued, sessionId, label }));
+  else if (args.json) ctx.stdout(JSON.stringify(holdSummary(issued, sessionId, label)));
+  else
+    ctx.stdout(
+      `${issued.outcome} ${issued.provider} account ${name(label, issued.accountSlot)}: session ${sessionId}, hold ${issued.holdId}, ends ${when(issued.expiresAtMs, ctx)}`,
+    );
+  if (saveError === null) return 0;
+  ctx.stderr(
+    `seat ${verb}: the hold was granted but ${path} could not record it (${saveError}); ` +
+      `release it with catalyst seat release --session-id ${sessionId}, or it lapses at ${new Date(issued.expiresAtMs).toISOString()}`,
   );
-  return 0;
+  return 3;
 }
 
 /** POST /api/v1/agent/credential-status (CTC-12196): the caller's own live holds, for one session or all. */
@@ -371,14 +462,18 @@ async function checkout(args: ParsedArgs, ctx: Ctx): Promise<number> {
   const { path, held } = seatStateFor(args, ctx);
   const flagged = sessionIdFlag(args);
   refuseOtherLiveHold(held, flagged, ctx);
+  ensureStateDir(path);
   const client = api(args, ctx);
   const body = await askBody(args, ctx, client);
   return issue("checkout", args, ctx, client, path, flagged ?? randomUUID(), body);
 }
 
 async function preview(args: ParsedArgs, ctx: Ctx): Promise<number> {
+  // The same session rule as checkout: only an explicit --session-id is sent, and a live hold of
+  // another session in this state is refused here exactly as checkout would refuse it.
   const { held } = seatStateFor(args, ctx);
-  const sessionId = sessionIdFlag(args) ?? (live(held, ctx) ? held.sessionId : undefined);
+  const sessionId = sessionIdFlag(args);
+  refuseOtherLiveHold(held, sessionId, ctx);
   const client = api(args, ctx);
   const body = await askBody(args, ctx, client);
   const query = new URLSearchParams();
@@ -404,13 +499,28 @@ async function preview(args: ParsedArgs, ctx: Ctx): Promise<number> {
     }
   }
   const label = slot === undefined ? null : await labelForSlot(client, slot);
-  if (args.json) ctx.stdout(JSON.stringify({ ...e, label, ...(named === undefined ? {} : { namedAccountSlot: named }) }));
+  // The candidate's numbers belong to the account the decision is about, or to none.
+  const candidate = e.candidate !== null && e.candidate.accountSlot === slot ? e.candidate : null;
+  if (args.json)
+    ctx.stdout(
+      JSON.stringify({
+        ...e,
+        outcome,
+        wouldIssue: outcome !== "refuse",
+        refusedReason: outcome === "refuse" ? reason : undefined,
+        refusedDetail: outcome === "refuse" ? detail : undefined,
+        candidate,
+        accountSlot: slot ?? null,
+        label,
+        ...(named === undefined ? {} : { namedAccountSlot: named }),
+      }),
+    );
   else if (outcome === "refuse") {
     const who = slot === undefined ? e.provider : `${e.provider} account ${name(label, slot)}`;
     ctx.stdout(`would refuse ${who}: ${[reason ?? "refused", detail].filter(Boolean).join(": ")}`);
   } else {
     const pct = (v: number | null | undefined) => (typeof v === "number" ? `${Math.round(v)}%` : "unknown");
-    const c = e.candidate !== null && e.candidate.accountSlot === slot ? e.candidate : null;
+    const c = candidate;
     const facts = c
       ? [
           ...(typeof c.probability === "number" && named === undefined ? [`chance ${Math.round(c.probability * 100)}%`] : []),
@@ -428,6 +538,8 @@ async function status(args: ParsedArgs, ctx: Ctx): Promise<number> {
   if (all && flagged !== undefined) throw new UsageError("pass --session-id or --all, not both");
   const { held } = seatStateFor(args, ctx);
   const sessionId = all ? undefined : (flagged ?? held?.sessionId);
+  if (!all && sessionId === undefined)
+    throw new UsageError("this state holds no session; pass --session-id ID for one session, or --all for every hold of yours");
   const client = api(args, ctx);
   const body = await readHolds(args, ctx, client, "seat status", sessionId);
   if (args.json) {
@@ -474,10 +586,7 @@ async function release(args: ParsedArgs, ctx: Ctx): Promise<number> {
   else {
     holds = (await readHolds(args, ctx, client, "seat release by session id", sessionId)).holds ?? [];
   }
-  if (holds.length === 0) {
-    ctx.stdout(`no live hold for session ${sessionId}`);
-    return 0;
-  }
+  const results: { accountSlot: string; holdId: string; label: string | null; outcome: string; reason?: string }[] = [];
   let failed = 0;
   for (const h of holds) {
     const res = await client.postJson<{ outcome: string; reason?: string }>(
@@ -485,13 +594,34 @@ async function release(args: ParsedArgs, ctx: Ctx): Promise<number> {
       { accountSlot: h.accountSlot, holdId: h.holdId },
       { accept: [403, 404] },
     );
-    if (res.status !== 200 || (res.body.outcome !== "released" && res.body.outcome !== "already-released")) {
-      refusal("release", res.body, ctx);
+    const ok = res.status === 200 && (res.body.outcome === "released" || res.body.outcome === "already-released");
+    results.push({
+      accountSlot: h.accountSlot,
+      holdId: h.holdId,
+      label: h.label,
+      outcome: ok ? res.body.outcome : "refused",
+      ...(ok ? {} : { reason: res.body.reason ?? "unexpected response" }),
+    });
+    if (!ok) {
       failed++;
+      if (!args.json) refusal("release", res.body, ctx);
       continue;
     }
-    ctx.stdout(`${res.body.outcome} ${name(h.label, h.accountSlot)}: hold ${h.holdId}, session ${sessionId}`);
+    if (!args.json) ctx.stdout(`${res.body.outcome} ${name(h.label, h.accountSlot)}: hold ${h.holdId}, session ${sessionId}`);
   }
-  if (failed === 0 && held !== null && held.sessionId === sessionId) rmSync(path, { force: true });
+  if (args.json) ctx.stdout(JSON.stringify({ sessionId, results }));
+  else if (holds.length === 0) ctx.stdout(`no live hold for session ${sessionId}`);
+  // Forget the session only if the file still records the hold just released: a checkout that
+  // saved a newer hold to the same state meanwhile keeps its record.
+  if (failed === 0 && held !== null && held.sessionId === sessionId)
+    withStateLock(path, () => {
+      let current: SeatState | null = null;
+      try {
+        current = readSeatState(path);
+      } catch {
+        return;
+      }
+      if (current !== null && current.sessionId === held.sessionId && current.holdId === held.holdId) rmSync(path, { force: true });
+    });
   return failed === 0 ? 0 : 2;
 }

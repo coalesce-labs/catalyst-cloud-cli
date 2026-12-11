@@ -732,7 +732,7 @@ export const VERB_USAGE: Record<string, string> = {
   ready: "ready [--onboarding] [--local-sync] [--json] [--offline]",
   accounts: "accounts [--all] [--json]",
   seat:
-    "seat <checkout [--provider P [--account LABEL]] [--size big|med] [--stage STAGE] [--harness claude,codex,opencode] [--session-id ID] [--print-credential] | preview [as checkout] | status [--session-id ID|--all] | renew [--session-id ID --provider P] | release [--session-id ID]> [--state NAME] [--key-env NAME] [--json]",
+    "seat <checkout [--provider P [--account LABEL]] [--size big|med] [--stage STAGE] [--harness claude,codex,opencode] [--session-id ID] [--print-credential] | preview [--provider P [--account LABEL]] [--size big|med] [--stage STAGE] [--harness claude,codex,opencode] [--session-id ID] | status [--session-id ID|--all] | renew [--session-id ID --provider P] [--print-credential] | release [--session-id ID]> [--state NAME] [--key-env NAME] [--json]",
   mcp: "mcp <add <name> --url URL <--auth none|--bearer SECRET_NAME|--header NAME=SECRET_NAME...>|list|remove <name>|status <name>> [--json]",
   team: "team <list|check <KEY>|check --all|map <KEY> [--stage role=StateName]... [--yes --plan-hash H]|adopt <KEY> [--undo] [--yes --plan-hash H]|migrate <KEY> [--choice sourceId=destinationId]... [--retire] [--yes --plan-hash H]|checklist <KEY>> [--json]",
   env: "env <inventory [path] | check <file> | migrate [catalyst.env.json] | draft [--root DIR] [--diff] [--write [--import-values]] | import [--root DIR] [--repo owner/name] [--yes] | shell [--root DIR] [--env-file FILE]... [--image REF] [--check]> [--json]   (THIS repository; no login, except import and --import-values, which sign in and store values — shell needs Docker and downloads Catalyst's image once)",
