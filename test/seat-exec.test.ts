@@ -1,0 +1,256 @@
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, test } from "vitest";
+import { parseArgs } from "../src/args";
+import { cmdSeat, seatStatePath, type SeatState } from "../src/seat";
+import { nextRenewDelay, RENEW_EVERY_MS, seatChild } from "../src/seat-exec";
+import { makeCtx, tempHome, type TestCtx } from "./helpers";
+
+const SECRET = "sk-ant-oat01-exec-fixture-secret";
+const NOW = Date.parse("2026-12-11T22:00:00Z");
+const ENDS = NOW + 4 * 3_600_000;
+
+type Call = { method: string; path: string; body: unknown };
+
+function seatCtx(routes: Record<string, (call: Call) => Response>): { ctx: TestCtx; calls: Call[] } {
+  const ctx = makeCtx(tempHome(), { now: () => new Date(NOW) });
+  ctx.env.SEAT_KEY = "workstation-key";
+  ctx.env.CATALYST_CLOUD_BASE_URL = "https://cloud.example.test";
+  const calls: Call[] = [];
+  ctx.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const call: Call = {
+      method: init?.method ?? "GET",
+      path: url.pathname,
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+    };
+    calls.push(call);
+    const route = routes[`${call.method} ${call.path}`];
+    return route ? route(call) : new Response("not found", { status: 404 });
+  };
+  return { ctx, calls };
+}
+
+const accounts = () =>
+  Response.json({
+    accounts: [
+      { accountSlot: "slot-b", provider: "claude", label: "Work Max" },
+      { accountSlot: "slot-g", provider: "glm", label: "GLM" },
+      { accountSlot: "slot-c", provider: "codex", label: "ChatGPT" },
+    ],
+  });
+const claudeCredential = { provider: "claude", authKind: "claude_setup_token", setupToken: SECRET, generation: 1 };
+const issued = (over: Record<string, unknown> = {}) => () =>
+  Response.json({
+    outcome: "issued",
+    provider: "claude",
+    credentialProvider: "claude",
+    accountSlot: "slot-b",
+    holdId: "hold-1",
+    expiresAtMs: ENDS,
+    principal: { kind: "user", id: "u1" },
+    credential: claudeCredential,
+    ...over,
+  });
+const released = () => Response.json({ outcome: "released", accountSlot: "slot-b", holdId: "hold-1" });
+
+/** Run `seat <verb> <flags> --key-env SEAT_KEY [-- command...]`. */
+function run(ctx: TestCtx, verb: string, flags: string[], command: string[] = []): Promise<number> {
+  return cmdSeat(
+    parseArgs(["seat", verb, ...flags, "--key-env", "SEAT_KEY", ...(command.length ? ["--", ...command] : [])]),
+    ctx,
+  );
+}
+
+function printed(ctx: TestCtx): string {
+  return [...ctx.out, ...ctx.err].join("\n");
+}
+
+const realRun = seatChild.run;
+let child: { command: string; argv: string[]; env: NodeJS.ProcessEnv } | null = null;
+function fakeChild(code = 0): void {
+  child = null;
+  seatChild.run = async (command, argv, env) => {
+    child = { command, argv, env };
+    return code;
+  };
+}
+afterEach(() => {
+  seatChild.run = realRun;
+});
+
+function seedState(ctx: TestCtx, state: Partial<SeatState> = {}): string {
+  const path = seatStatePath(parseArgs(["seat", "status"]), ctx);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(
+    path,
+    JSON.stringify({ sessionId: "sess-1", provider: "claude", accountSlot: "slot-b", label: "Work Max", holdId: "hold-1", expiresAtMs: ENDS, ...state }),
+  );
+  return path;
+}
+
+describe("seat exec", () => {
+  test("runs the command with the setup token in its environment only, never on the terminal or in the state file", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    ctx.env.ANTHROPIC_API_KEY = "callers-own-key";
+    ctx.env.ANTHROPIC_BASE_URL = "https://elsewhere.example.test";
+    fakeChild(7);
+    expect(await run(ctx, "exec", ["--provider", "claude", "--session-id", "s1"], ["claude", "-p", "hi"])).toBe(7);
+    expect(child!.command).toBe("claude");
+    expect(child!.argv).toEqual(["-p", "hi"]);
+    expect(child!.env.CLAUDE_CODE_OAUTH_TOKEN).toBe(SECRET);
+    expect(child!.env.CATALYST_SEAT_SESSION).toBe("s1");
+    // The caller's own login variables never reach the child beside the held one.
+    expect(child!.env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(child!.env.ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(printed(ctx)).not.toContain(SECRET);
+    expect(printed(ctx)).toMatch(/issued claude account Work Max \(slot-b\): session s1, hold hold-1/);
+    const statePath = join(dirname(seatStatePath(parseArgs(["seat", "status"]), ctx)), "session-s1.json");
+    expect(readFileSync(statePath, "utf8")).not.toContain(SECRET);
+    // The hold is kept when the command exits: no release call.
+    expect(calls.some((c) => c.path === "/api/v1/agent/credential-release")).toBe(false);
+  });
+
+  test("--release gives the hold back when the command exits and forgets the session", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued(),
+      "POST /api/v1/agent/credential-release": released,
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    fakeChild(0);
+    expect(await run(ctx, "exec", ["--provider", "claude", "--release"], ["true"])).toBe(0);
+    const release = calls.find((c) => c.path === "/api/v1/agent/credential-release")!;
+    expect(release.body).toEqual({ accountSlot: "slot-b", holdId: "hold-1" });
+    expect(existsSync(seatStatePath(parseArgs(["seat", "status"]), ctx))).toBe(false);
+  });
+
+  test("a GLM key goes in as the bearer with the provider's own endpoint", async () => {
+    const { ctx } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({
+        provider: "glm",
+        credentialProvider: "glm",
+        accountSlot: "slot-g",
+        credential: { provider: "glm", authKind: "anthropic_bearer", authToken: SECRET, generation: 1 },
+      }),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    fakeChild(0);
+    expect(await run(ctx, "exec", ["--provider", "glm"], ["claude"])).toBe(0);
+    expect(child!.env.ANTHROPIC_AUTH_TOKEN).toBe(SECRET);
+    expect(child!.env.ANTHROPIC_BASE_URL).toBe("https://api.z.ai/api/anthropic");
+    expect(child!.env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+    expect(printed(ctx)).not.toContain(SECRET);
+  });
+
+  test("a Codex account writes auth.json at mode 600 into --codex-home and points CODEX_HOME at it", async () => {
+    const authJson = JSON.stringify({ tokens: { access_token: SECRET, refresh_token: "sentinel" } });
+    const { ctx } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({
+        provider: "codex",
+        credentialProvider: "codex",
+        accountSlot: "slot-c",
+        credential: { provider: "codex", authKind: "codex_auth_json", authJson, generation: 1, brokered: true },
+      }),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const home = join(ctx.home, "codex-scratch");
+    fakeChild(0);
+    expect(await run(ctx, "exec", ["--provider", "codex", "--codex-home", home], ["codex", "exec", "hi"])).toBe(0);
+    expect(child!.env.CODEX_HOME).toBe(home);
+    expect(readFileSync(join(home, "auth.json"), "utf8")).toBe(authJson);
+    expect(statSync(join(home, "auth.json")).mode & 0o777).toBe(0o600);
+    expect(statSync(home).mode & 0o777).toBe(0o700);
+    expect(child!.env.OPENAI_API_KEY).toBeUndefined();
+    expect(printed(ctx)).not.toContain(SECRET);
+  });
+
+  test("a Codex account without --codex-home is refused, the hold given back, and nothing runs", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({
+        provider: "codex",
+        accountSlot: "slot-c",
+        credential: { provider: "codex", authKind: "codex_auth_json", authJson: "{}", generation: 1 },
+      }),
+      "POST /api/v1/agent/credential-release": released,
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    fakeChild(0);
+    await expect(run(ctx, "exec", ["--provider", "codex"], ["codex"])).rejects.toThrow(/--codex-home/);
+    expect(child).toBeNull();
+    expect(calls.some((c) => c.path === "/api/v1/agent/credential-release")).toBe(true);
+  });
+
+  test("a session this state holds is renewed on the same account", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued({ outcome: "renewed" }), "GET /api/v1/coding-accounts": accounts });
+    seedState(ctx);
+    fakeChild(0);
+    expect(await run(ctx, "exec", [], ["claude"])).toBe(0);
+    const post = calls.find((c) => c.path === "/api/v1/agent/credential-checkout")!;
+    expect(post.body).toEqual({ sessionId: "sess-1", provider: "claude", accountSlot: "slot-b" });
+    expect(printed(ctx)).toMatch(/renewed claude account/);
+  });
+
+  test("a lapsed hold that cannot be taken again says it ended and runs nothing", async () => {
+    const { ctx } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": () =>
+        Response.json({ outcome: "refused", reason: "account_slot_unavailable", provider: "claude" }, { status: 409 }),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    seedState(ctx, { expiresAtMs: NOW - 1000 });
+    fakeChild(0);
+    expect(await run(ctx, "exec", [], ["claude"])).toBe(2);
+    expect(child).toBeNull();
+    expect(printed(ctx)).toMatch(/the hold on Work Max \(slot-b\) ended .* and could not be taken again/);
+    expect(printed(ctx)).toMatch(/seat exec refused: account_slot_unavailable/);
+  });
+
+  test("needs a command after --", async () => {
+    const { ctx } = seatCtx({});
+    await expect(run(ctx, "exec", ["--provider", "claude"])).rejects.toThrow(/needs a command/);
+  });
+});
+
+describe("seat credential-file", () => {
+  test("writes NAME=value lines at mode 600 and prints only the hold", async () => {
+    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    const out = join(ctx.home, "seat.env");
+    expect(await run(ctx, "credential-file", ["--provider", "claude", "--out", out])).toBe(0);
+    expect(readFileSync(out, "utf8")).toBe(`CLAUDE_CODE_OAUTH_TOKEN=${SECRET}\n`);
+    expect(statSync(out).mode & 0o777).toBe(0o600);
+    expect(printed(ctx)).not.toContain(SECRET);
+    expect(ctx.out.join("\n")).toMatch(/credential written to .*seat\.env \(mode 600\)/);
+  });
+
+  test("a Codex account's file is its auth.json", async () => {
+    const authJson = JSON.stringify({ tokens: { access_token: SECRET } });
+    const { ctx } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({
+        provider: "codex",
+        accountSlot: "slot-c",
+        credential: { provider: "codex", authKind: "codex_auth_json", authJson, generation: 1 },
+      }),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const out = join(ctx.home, "auth.json");
+    expect(await run(ctx, "credential-file", ["--provider", "codex", "--out", out, "--json"])).toBe(0);
+    expect(readFileSync(out, "utf8")).toBe(authJson);
+    expect(JSON.parse(ctx.out[0]!)).toMatchObject({ format: "codex-auth-json", holdId: "hold-1" });
+    expect(printed(ctx)).not.toContain(SECRET);
+  });
+
+  test("a missing directory is refused before any hold is taken", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued() });
+    await expect(run(ctx, "credential-file", ["--provider", "claude", "--out", join(ctx.home, "nope", "x.env")])).rejects.toThrow(
+      /does not exist/,
+    );
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("renewal cadence", () => {
+  test("hourly, or five minutes before a brokered access token ends, never under a minute", () => {
+    expect(nextRenewDelay({ authKind: "claude_setup_token", setupToken: "x" }, NOW)).toBe(RENEW_EVERY_MS);
+    expect(nextRenewDelay({ authKind: "codex_auth_json", authJson: "{}", accessExpiresAtMs: NOW + 30 * 60_000 }, NOW)).toBe(25 * 60_000);
+    expect(nextRenewDelay({ authKind: "codex_auth_json", authJson: "{}", accessExpiresAtMs: NOW + 2 * 60_000 }, NOW)).toBe(60_000);
+  });
+});

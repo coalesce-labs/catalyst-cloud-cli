@@ -17,6 +17,7 @@ import { DEFAULT_BASE_URL, requireConfig, type Ctx } from "./config.js";
 import { CliError, UsageError } from "./errors.js";
 import { needsNewerCloud, type CodingAccount } from "./execution.js";
 import { ApiClient, apiClient } from "./transport.js";
+import { credentialFile, execWithCredential } from "./seat-exec.js";
 
 const HARNESSES = new Set(["claude", "codex", "opencode"]);
 const TOKEN = /^[A-Za-z0-9._-]{1,128}$/;
@@ -26,7 +27,8 @@ const LAPSING_SOON_MS = 30 * 60_000;
 export const SEAT_USAGE =
   "seat <checkout [--provider P [--account LABEL]] [--size big|med] [--stage STAGE] [--harness claude,codex,opencode] [--session-id ID] [--print-credential]" +
   " | preview [--provider P [--account LABEL]] [--size big|med] [--stage STAGE] [--harness claude,codex,opencode] [--session-id ID]" +
-  " | status [--session-id ID | --all] | renew [--session-id ID --provider P] [--print-credential] | release [--session-id ID]>" +
+  " | status [--session-id ID | --all] | renew [--session-id ID --provider P] [--print-credential] | release [--session-id ID]" +
+  " | exec [as checkout] [--codex-home DIR] [--release] -- COMMAND... | credential-file --out PATH [as checkout]>" +
   " [--state NAME] [--key-env NAME] [--json]";
 
 /** What the state file keeps: the session and its hold, never the credential. */
@@ -40,7 +42,7 @@ export interface SeatState {
   expiresAtMs: number;
 }
 
-interface Issued {
+export interface Issued {
   outcome: "issued" | "renewed";
   provider: string;
   credentialProvider?: string;
@@ -53,7 +55,7 @@ interface Issued {
   [key: string]: unknown;
 }
 
-interface Refused {
+export interface Refused {
   outcome: string;
   reason?: string;
   detail?: string;
@@ -99,6 +101,9 @@ interface StatusHold {
 
 export async function cmdSeat(args: ParsedArgs, ctx: Ctx): Promise<number> {
   const [action, ...extra] = positionals(args);
+  // CTC-12198 — exec takes the command after `--`; credential-file takes none.
+  if (action === "exec") return execWithCredential(args, ctx, extra);
+  if (action === "credential-file" && extra.length === 0) return credentialFile(args, ctx);
   if (extra.length > 0) throw new UsageError(SEAT_USAGE);
   switch (action) {
     case "checkout":
@@ -157,7 +162,7 @@ export function seatStateFor(
 }
 
 /** checkout and renew never replace a live hold of another session: it would be forgotten. */
-function refuseOtherLiveHold(held: SeatState | null, sessionId: string | undefined, ctx: Ctx): void {
+export function refuseOtherLiveHold(held: SeatState | null, sessionId: string | undefined, ctx: Ctx): void {
   if (!live(held, ctx) || held.sessionId === sessionId) return;
   throw new UsageError(
     `this state already holds ${name(held.label, held.accountSlot)} for session ${held.sessionId} until ${new Date(held.expiresAtMs).toISOString()}; ` +
@@ -313,7 +318,7 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-function writeSeatState(path: string, state: SeatState): void {
+export function writeSeatState(path: string, state: SeatState): void {
   withStateLock(path, () => {
     const tmp = `${path}.${process.pid}.tmp`;
     // A leftover temp file could carry a looser mode; remove it so `wx` creates a fresh file at 600
@@ -335,7 +340,7 @@ function writeSeatState(path: string, state: SeatState): void {
 
 // ── shared pieces ────────────────────────────────────────────────────────────────────────────────
 
-function api(args: ParsedArgs, ctx: Ctx): ApiClient {
+export function api(args: ParsedArgs, ctx: Ctx): ApiClient {
   const keyEnv = flagString(args, "key-env");
   if (keyEnv === undefined) return apiClient(requireConfig(ctx), ctx);
   if (!/^[A-Z][A-Z0-9_]*$/.test(keyEnv)) throw new UsageError("--key-env must name an uppercase environment variable");
@@ -350,19 +355,19 @@ function baseUrl(args: ParsedArgs, ctx: Ctx): string {
     : (ctx.env.CATALYST_CLOUD_BASE_URL ?? DEFAULT_BASE_URL);
 }
 
-function sessionIdFlag(args: ParsedArgs): string | undefined {
+export function sessionIdFlag(args: ParsedArgs): string | undefined {
   const id = flagString(args, "session-id");
   if (id !== undefined && !TOKEN.test(id))
     throw new UsageError("--session-id must be one token of at most 128 letters, digits, dots, underscores or hyphens");
   return id;
 }
 
-function live(state: SeatState | null, ctx: Ctx): state is SeatState {
+export function live(state: SeatState | null, ctx: Ctx): state is SeatState {
   return state !== null && state.expiresAtMs > ctx.now().getTime();
 }
 
 /** The ask a checkout and a preview share: provider or a sized draw, a named account, harnesses. */
-async function askBody(args: ParsedArgs, ctx: Ctx, client: ApiClient): Promise<Record<string, unknown>> {
+export async function askBody(args: ParsedArgs, ctx: Ctx, client: ApiClient): Promise<Record<string, unknown>> {
   const provider = flagString(args, "provider");
   const account = flagString(args, "account");
   const size = flagString(args, "size");
@@ -412,7 +417,7 @@ async function slotForLabel(client: ApiClient, ctx: Ctx, provider: string, label
 }
 
 /** The label for a slot, for the line a person reads. Best effort: a failed read prints the slot. */
-async function labelForSlot(client: ApiClient, slot: string): Promise<string | null> {
+export async function labelForSlot(client: ApiClient, slot: string): Promise<string | null> {
   try {
     const found = (await codingAccounts(client))?.find((a) => a.accountSlot === slot);
     return typeof found?.label === "string" && found.label.trim() !== "" ? found.label.trim() : null;
@@ -421,18 +426,18 @@ async function labelForSlot(client: ApiClient, slot: string): Promise<string | n
   }
 }
 
-function when(ms: number, ctx: Ctx): string {
+export function when(ms: number, ctx: Ctx): string {
   const left = ms - ctx.now().getTime();
   const mins = Math.round(left / 60_000);
   const rel = left <= 0 ? "ended" : mins >= 60 ? `in ${Math.floor(mins / 60)}h ${mins % 60}m` : `in ${mins}m`;
   return `${new Date(ms).toISOString()} (${rel})`;
 }
 
-function name(label: string | null | undefined, slot: string): string {
+export function name(label: string | null | undefined, slot: string): string {
   return label ? `${label} (${slot})` : slot;
 }
 
-function refusal(verb: string, body: Refused, ctx: Ctx): number {
+export function refusal(verb: string, body: Refused, ctx: Ctx): number {
   const parts = [body.reason ?? body.error ?? "unexpected response"];
   if (body.detail) parts.push(body.detail);
   ctx.stderr(`seat ${verb} refused: ${parts.join(": ")}${body.holdId ? ` (the session's hold is ${body.holdId})` : ""}`);

@@ -1,0 +1,336 @@
+// seat-exec.ts — `catalyst seat exec -- COMMAND...` and `catalyst seat credential-file --out PATH`:
+// hand a held account's credential to a harness without it ever reaching a terminal (CTC-12198).
+//
+// ⛔ THE CREDENTIAL GOES ONLY INTO THE CHILD'S ENVIRONMENT OR A MODE-600 FILE. Nothing here prints it,
+// logs it or passes it in argv. Every line printed is built from the hold's names, ids and times.
+//
+// Both verbs call the checkout: a session this state already holds is renewed on the same account
+// (the state file never keeps the credential, so a renewal is how it is fetched again), and a new
+// session is checked out with the same flags `seat checkout` takes. exec then runs the command with
+// the credential in its environment, renews the hold while the command runs, and keeps the hold when
+// the command exits unless `--release` asks to give it back. A hold nobody renews lapses on its own
+// four hours after its last checkout or renewal.
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { flagBool, flagString, type ParsedArgs } from "./args.js";
+import type { Ctx } from "./config.js";
+import { CliError, UsageError } from "./errors.js";
+import {
+  api,
+  askBody,
+  labelForSlot,
+  name,
+  refusal,
+  refuseOtherLiveHold,
+  seatStateFor,
+  sessionIdFlag,
+  when,
+  writeSeatState,
+  type Issued,
+  type Refused,
+} from "./seat.js";
+import type { ApiClient } from "./transport.js";
+
+/** The Anthropic-protocol endpoints of the bearer providers, as the runner's provider catalog
+ *  (packages/protocol/src/providers.ts in catalyst-cloud) declares them. */
+export const ANTHROPIC_BASE_URLS: Record<string, string> = {
+  glm: "https://api.z.ai/api/anthropic",
+  qwen: "https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic",
+  openrouter: "https://openrouter.ai/api",
+};
+
+/** Every variable that would make a harness use a login other than the one held. The child gets
+ *  none of these from the caller's environment, only the ones the held credential sets. */
+export const LOGIN_VARS = [
+  "CLAUDE_CODE_OAUTH_TOKEN",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "ANTHROPIC_BASE_URL",
+  "CODEX_HOME",
+  "OPENAI_API_KEY",
+] as const;
+
+/** How often exec renews a hold while its command runs; a brokered Codex access token sooner. */
+export const RENEW_EVERY_MS = 60 * 60_000;
+const RENEW_MARGIN_MS = 5 * 60_000;
+const RENEW_FLOOR_MS = 60_000;
+
+type Credential =
+  | { authKind: "claude_setup_token"; setupToken: string }
+  | { authKind: "anthropic_bearer"; provider: string; authToken: string }
+  | { authKind: "codex_auth_json"; authJson: string; accessExpiresAtMs?: number }
+  | { authKind: string; [key: string]: unknown };
+
+type Held = Issued & { credential?: Credential };
+
+/** The child process seam: tests replace `run` to see the command and environment it would get. */
+export const seatChild = {
+  run: (command: string, argv: string[], env: NodeJS.ProcessEnv): Promise<number> =>
+    new Promise((done, fail) => {
+      const child = spawn(command, argv, { stdio: "inherit", env });
+      const forward = (signal: NodeJS.Signals) => () => child.kill(signal);
+      const handlers = (["SIGINT", "SIGTERM", "SIGHUP"] as const).map((sig) => [sig, forward(sig)] as const);
+      for (const [sig, h] of handlers) process.on(sig, h);
+      const off = () => {
+        for (const [sig, h] of handlers) process.off(sig, h);
+      };
+      child.on("error", (err) => {
+        off();
+        fail(new CliError(`seat exec could not start ${command}: ${err.message}`, "seat-exec-start"));
+      });
+      child.on("exit", (code, signal) => {
+        off();
+        done(code ?? (signal ? 128 + (signalNumber(signal) ?? 0) : 1));
+      });
+    }),
+};
+
+function signalNumber(signal: NodeJS.Signals): number | undefined {
+  return ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[signal];
+}
+
+/** Write `content` at `path`, mode 600 from its first byte, replacing the old file in one rename. */
+export function writePrivateFile(path: string, content: string): void {
+  const tmp = `${path}.${process.pid}.tmp`;
+  rmSync(tmp, { force: true });
+  writeFileSync(tmp, content, { mode: 0o600, flag: "wx" });
+  renameSync(tmp, path);
+}
+
+/** The environment a harness needs for this credential, and the Codex auth file when it is one. */
+export function credentialEnv(
+  credential: Credential,
+  codexHome: string | undefined,
+): { env: Record<string, string>; authJson?: string } {
+  switch (credential.authKind) {
+    case "claude_setup_token": {
+      const c = credential as { setupToken: string };
+      return { env: { CLAUDE_CODE_OAUTH_TOKEN: c.setupToken } };
+    }
+    case "anthropic_bearer": {
+      const c = credential as { provider: string; authToken: string };
+      if (c.provider === "anthropic") return { env: { ANTHROPIC_API_KEY: c.authToken } };
+      const base = ANTHROPIC_BASE_URLS[c.provider];
+      if (base === undefined)
+        throw new CliError(`seat cannot deliver a ${c.provider} key: no endpoint is known for that provider`, "seat-unknown-endpoint");
+      return { env: { ANTHROPIC_AUTH_TOKEN: c.authToken, ANTHROPIC_BASE_URL: base } };
+    }
+    case "codex_auth_json": {
+      const c = credential as { authJson: string };
+      if (codexHome === undefined)
+        throw new UsageError("a Codex account needs --codex-home DIR: its auth.json is written there at mode 600");
+      return { env: { CODEX_HOME: codexHome }, authJson: c.authJson };
+    }
+    default:
+      throw new CliError(`seat cannot deliver a ${credential.authKind} credential`, "seat-unsupported-credential");
+  }
+}
+
+function writeCodexHome(dir: string, authJson: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  writePrivateFile(join(dir, "auth.json"), authJson);
+}
+
+/** The delay before the next renewal: hourly, or 5 minutes before a brokered access token ends. */
+export function nextRenewDelay(credential: Credential | undefined, nowMs: number): number {
+  const access = (credential as { accessExpiresAtMs?: unknown } | undefined)?.accessExpiresAtMs;
+  if (typeof access !== "number") return RENEW_EVERY_MS;
+  return Math.max(RENEW_FLOOR_MS, Math.min(RENEW_EVERY_MS, access - nowMs - RENEW_MARGIN_MS));
+}
+
+interface Obtained {
+  client: ApiClient;
+  path: string;
+  sessionId: string;
+  provider: string;
+  held: Held;
+  label: string | null;
+}
+
+/**
+ * Check out (or renew) the hold and return its credential, writing the state file. A session the
+ * state holds, live or lapsed, is asked for again on the same account, so a refusal there means the
+ * hold ended and could not be taken back.
+ */
+async function obtain(verb: string, args: ParsedArgs, ctx: Ctx): Promise<Obtained | number> {
+  const { path, held: state } = seatStateFor(args, ctx);
+  const flagged = sessionIdFlag(args);
+  const client = api(args, ctx);
+  const same = state !== null && (flagged === undefined || flagged === state.sessionId);
+  let sessionId: string;
+  let body: Record<string, unknown>;
+  if (same) {
+    sessionId = state.sessionId;
+    body = { provider: state.provider, accountSlot: state.accountSlot };
+  } else {
+    refuseOtherLiveHold(state, flagged, ctx);
+    sessionId = flagged ?? randomUUID();
+    body = await askBody(args, ctx, client);
+  }
+  const res = await client.postJson<Held | Refused>(
+    "/api/v1/agent/credential-checkout",
+    { sessionId, ...body },
+    { accept: [409] },
+  );
+  if (res.status !== 200 || (res.body.outcome !== "issued" && res.body.outcome !== "renewed")) {
+    if (same && state.expiresAtMs <= ctx.now().getTime())
+      ctx.stderr(
+        `seat ${verb}: the hold on ${name(state.label, state.accountSlot)} ended ${when(state.expiresAtMs, ctx)} and could not be taken again`,
+      );
+    return refusal(verb, res.body as Refused, ctx);
+  }
+  const issued = res.body as Held;
+  if (issued.credential === undefined)
+    throw new CliError(`seat ${verb}: the cloud returned a hold with no credential`, "seat-no-credential");
+  const label = await labelForSlot(client, issued.accountSlot);
+  writeSeatState(path, {
+    sessionId,
+    provider: issued.provider,
+    ...(issued.credentialProvider ? { credentialProvider: issued.credentialProvider } : {}),
+    accountSlot: issued.accountSlot,
+    label,
+    holdId: issued.holdId,
+    expiresAtMs: issued.expiresAtMs,
+  });
+  return { client, path, sessionId, provider: issued.provider, held: issued, label };
+}
+
+function holdLine(o: Obtained, ctx: Ctx): string {
+  return `${o.held.outcome} ${o.provider} account ${name(o.label, o.held.accountSlot)}: session ${o.sessionId}, hold ${o.held.holdId}, ends ${when(o.held.expiresAtMs, ctx)}`;
+}
+
+/** `seat exec [checkout flags] [--codex-home DIR] [--release] -- COMMAND...` */
+export async function execWithCredential(args: ParsedArgs, ctx: Ctx, command: string[]): Promise<number> {
+  const [cmd, ...argv] = command;
+  if (cmd === undefined) throw new UsageError("seat exec needs a command after --, for example: catalyst seat exec --provider claude -- claude");
+  const codexFlag = flagString(args, "codex-home");
+  const codexHome = codexFlag === undefined ? undefined : resolve(codexFlag);
+  const got = await obtain("exec", args, ctx);
+  if (typeof got === "number") return got;
+  let delivered: { env: Record<string, string>; authJson?: string };
+  try {
+    delivered = credentialEnv(got.held.credential!, codexHome);
+  } catch (err) {
+    await releaseQuietly(got, ctx);
+    throw err;
+  }
+  if (delivered.authJson !== undefined) writeCodexHome(codexHome!, delivered.authJson);
+  ctx.stderr(`seat exec: ${holdLine(got, ctx)}`);
+
+  const env: NodeJS.ProcessEnv = { ...ctx.env };
+  for (const v of LOGIN_VARS) delete env[v];
+  Object.assign(env, delivered.env, { CATALYST_SEAT_SESSION: got.sessionId });
+
+  // Renew while the command runs, so a long session keeps its hold and a Codex home keeps a live
+  // access token. A failed renewal is reported once; the command keeps the credential it has.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let warned = false;
+  const schedule = (credential: Credential | undefined) => {
+    timer = setTimeout(() => void renewNow(), nextRenewDelay(credential, ctx.now().getTime()));
+    timer.unref?.();
+  };
+  const renewNow = async () => {
+    try {
+      const again = await obtain("exec", args, quiet(ctx));
+      if (typeof again === "number") throw new Error("refused");
+      got.held = again.held;
+      const next = credentialEnv(again.held.credential!, codexHome);
+      if (next.authJson !== undefined) writeCodexHome(codexHome!, next.authJson);
+      schedule(again.held.credential);
+    } catch {
+      if (!warned)
+        ctx.stderr(
+          `seat exec: the hold could not be renewed; it ends ${when(got.held.expiresAtMs, ctx)} unless catalyst seat renew succeeds`,
+        );
+      warned = true;
+    }
+  };
+  schedule(got.held.credential);
+  let code: number;
+  try {
+    code = await seatChild.run(cmd, argv, env);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+  if (flagBool(args, "release")) await releaseQuietly(got, ctx);
+  return code;
+}
+
+/** `seat credential-file --out PATH [checkout flags]`: the credential in a mode-600 file. A Codex
+ *  account's file is its auth.json; any other is `NAME=value` lines a launcher can read. */
+export async function credentialFile(args: ParsedArgs, ctx: Ctx): Promise<number> {
+  const outFlag = flagString(args, "out");
+  if (outFlag === undefined) throw new UsageError("seat credential-file needs --out PATH");
+  const out = resolve(outFlag);
+  let dirOk = false;
+  try {
+    dirOk = statSync(dirname(out)).isDirectory();
+  } catch {
+    dirOk = false;
+  }
+  if (!dirOk) throw new UsageError(`the directory for --out does not exist: ${dirname(out)}`);
+  try {
+    if (statSync(out).isDirectory()) throw new UsageError(`--out names a directory: ${out}`);
+  } catch (err) {
+    if (err instanceof UsageError) throw err;
+  }
+  const got = await obtain("credential-file", args, ctx);
+  if (typeof got === "number") return got;
+  const credential = got.held.credential!;
+  let content: string;
+  if (credential.authKind === "codex_auth_json") content = (credential as { authJson: string }).authJson;
+  else {
+    let delivered: { env: Record<string, string> };
+    try {
+      delivered = credentialEnv(credential, undefined);
+    } catch (err) {
+      await releaseQuietly(got, ctx);
+      throw err;
+    }
+    content = Object.entries(delivered.env)
+      .map(([k, v]) => `${k}=${v}\n`)
+      .join("");
+  }
+  writePrivateFile(out, content);
+  if (args.json)
+    ctx.stdout(
+      JSON.stringify({
+        outcome: got.held.outcome,
+        sessionId: got.sessionId,
+        provider: got.provider,
+        accountSlot: got.held.accountSlot,
+        label: got.label,
+        holdId: got.held.holdId,
+        expiresAtMs: got.held.expiresAtMs,
+        file: out,
+        format: credential.authKind === "codex_auth_json" ? "codex-auth-json" : "env",
+      }),
+    );
+  else ctx.stdout(`${holdLine(got, ctx)}; credential written to ${out} (mode 600)`);
+  return 0;
+}
+
+function quiet(ctx: Ctx): Ctx {
+  return { ...ctx, stdout: () => {}, stderr: () => {} };
+}
+
+async function releaseQuietly(got: Obtained, ctx: Ctx): Promise<void> {
+  try {
+    const res = await got.client.postJson<{ outcome: string }>(
+      "/api/v1/agent/credential-release",
+      { accountSlot: got.held.accountSlot, holdId: got.held.holdId },
+      { accept: [403, 404] },
+    );
+    if (res.body.outcome === "released" || res.body.outcome === "already-released") {
+      rmSync(got.path, { force: true });
+      ctx.stderr(`seat: released ${name(got.label, got.held.accountSlot)}: hold ${got.held.holdId}`);
+      return;
+    }
+  } catch {
+    // reported below
+  }
+  ctx.stderr(`seat: could not release hold ${got.held.holdId}; it lapses ${when(got.held.expiresAtMs, ctx)}`);
+}
