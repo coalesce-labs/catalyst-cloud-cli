@@ -375,6 +375,51 @@ describe("seat exec", () => {
     expect(printed(ctx)).toMatch(/could not be renewed/);
   });
 
+  test("asks for no hold when the state directory cannot record one", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued() });
+    writeFileSync(join(ctx.home, "blocker"), "");
+    ctx.env.XDG_STATE_HOME = join(ctx.home, "blocker", "state");
+    await expect(run(ctx, "exec", ["--provider", "claude"], ["claude"])).rejects.toThrow(/not usable/);
+    expect(calls.filter((c) => c.path === "/api/v1/agent/credential-checkout")).toHaveLength(0);
+  });
+
+  test("gives a fresh hold back when the state cannot record it, and runs nothing", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued(),
+      "POST /api/v1/agent/credential-release": released,
+    });
+    const statePath = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    // The temp file the state write needs is a directory, so the write fails after the grant.
+    mkdirSync(`${statePath}.${process.pid}.tmp`, { recursive: true });
+    let ran = false;
+    seatChild.run = async () => {
+      ran = true;
+      return 0;
+    };
+    await expect(run(ctx, "exec", ["--provider", "claude"], ["claude"])).rejects.toThrow(/could not record hold hold-1/);
+    expect(ran).toBe(false);
+    expect(calls.filter((c) => c.path === "/api/v1/agent/credential-release").map((c) => c.body)).toEqual([
+      { accountSlot: "slot-b", holdId: "hold-1" },
+    ]);
+  });
+
+  test("--release keeps the record of a newer hold saved to the same state meanwhile", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued(),
+      "POST /api/v1/agent/credential-release": released,
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const statePath = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    seatChild.run = async () => {
+      // A later exec, its own hold released by hand, saved another session to this state.
+      seedState(ctx, { sessionId: "newer", holdId: "hold-newer" });
+      return 0;
+    };
+    expect(await run(ctx, "exec", ["--provider", "claude", "--release"], ["claude"])).toBe(0);
+    expect(calls.filter((c) => c.path === "/api/v1/agent/credential-release")).toHaveLength(1);
+    expect((JSON.parse(readFileSync(statePath, "utf8")) as SeatState).sessionId).toBe("newer");
+  });
+
   test("needs a command after --", async () => {
     const { ctx } = seatCtx({});
     await expect(run(ctx, "exec", ["--provider", "claude"])).rejects.toThrow(/needs a command/);

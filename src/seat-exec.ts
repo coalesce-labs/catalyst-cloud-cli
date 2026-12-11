@@ -24,9 +24,12 @@ import {
   name,
   refusal,
   refuseOtherLiveHold,
+  ensureStateDir,
+  readSeatState,
   seatStateFor,
   sessionIdFlag,
   when,
+  withStateLock,
   writeSeatState,
   live,
   type Issued,
@@ -184,6 +187,8 @@ async function obtain(
       );
     same = false;
   }
+  // A hold is never asked for unless this state can record it.
+  ensureStateDir(path);
   let sessionId: string;
   let body: Record<string, unknown>;
   if (same && state !== null) {
@@ -210,16 +215,27 @@ async function obtain(
   if (issued.credential === undefined)
     throw new CliError(`seat ${verb}: the cloud returned a hold with no credential`, "seat-no-credential");
   const label = await labelForSlot(client, issued.accountSlot);
-  writeSeatState(path, {
-    sessionId,
-    provider: issued.provider,
-    ...(issued.credentialProvider ? { credentialProvider: issued.credentialProvider } : {}),
-    accountSlot: issued.accountSlot,
-    label,
-    holdId: issued.holdId,
-    expiresAtMs: issued.expiresAtMs,
-  });
-  return { fresh: !same, client, path, sessionId, provider: issued.provider, held: issued, label };
+  const got: Obtained = { fresh: !same, client, path, sessionId, provider: issued.provider, held: issued, label };
+  try {
+    writeSeatState(path, {
+      sessionId,
+      provider: issued.provider,
+      ...(issued.credentialProvider ? { credentialProvider: issued.credentialProvider } : {}),
+      accountSlot: issued.accountSlot,
+      label,
+      holdId: issued.holdId,
+      expiresAtMs: issued.expiresAtMs,
+    });
+  } catch (err) {
+    // A fresh hold this state cannot record is given back now rather than left to lapse unseen; a
+    // renewed one stays recorded under its earlier end.
+    if (got.fresh) await releaseQuietly(got, ctx);
+    throw new CliError(
+      `seat ${verb}: ${path} could not record hold ${issued.holdId} (${err instanceof Error ? err.message : String(err)})`,
+      "seat-state-unsaved",
+    );
+  }
+  return got;
 }
 
 /** Whether a checkout flag names something other than the session this state holds. */
@@ -372,6 +388,20 @@ function quiet(ctx: Ctx): Ctx {
   return { ...ctx, stdout: () => {}, stderr: () => {} };
 }
 
+/** Forget the session only if the state still records the hold just released: a newer hold saved to
+ *  the same state meanwhile keeps its record. */
+function forgetIfStillHeld(got: Obtained): void {
+  try {
+    withStateLock(got.path, () => {
+      const current = readSeatState(got.path);
+      if (current !== null && current.sessionId === got.sessionId && current.holdId === got.held.holdId)
+        rmSync(got.path, { force: true });
+    });
+  } catch {
+    // An unreadable or locked state is left as it is: it may record a live hold.
+  }
+}
+
 async function releaseQuietly(got: Obtained, ctx: Ctx): Promise<void> {
   try {
     const res = await got.client.postJson<{ outcome: string }>(
@@ -380,7 +410,7 @@ async function releaseQuietly(got: Obtained, ctx: Ctx): Promise<void> {
       { accept: [403, 404] },
     );
     if (res.body.outcome === "released" || res.body.outcome === "already-released") {
-      rmSync(got.path, { force: true });
+      forgetIfStillHeld(got);
       ctx.stderr(`seat: released ${name(got.label, got.held.accountSlot)}: hold ${got.held.holdId}`);
       return;
     }

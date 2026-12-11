@@ -221,7 +221,7 @@ function invalidState(path: string, why: string): CliError {
 
 /** The state directory exists, is 700 and writable: checked before a hold is asked for, so a hold
  *  is never granted to a state that cannot record it. */
-function ensureStateDir(path: string): void {
+export function ensureStateDir(path: string): void {
   const dir = dirname(path);
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -239,7 +239,7 @@ const LOCK_WAIT_MS = 5_000;
 const LOCK_STALE_MS = 30_000;
 
 /** One writer per state file: every write and every delete of it runs under `<state>.lock`. */
-function withStateLock<T>(path: string, fn: () => T): T {
+export function withStateLock<T>(path: string, fn: () => T): T {
   ensureStateDir(path);
   const lock = `${path}.lock`;
   const deadline = Date.now() + LOCK_WAIT_MS;
