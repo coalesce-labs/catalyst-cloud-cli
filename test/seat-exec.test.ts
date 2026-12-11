@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { parseArgs } from "../src/args";
@@ -330,6 +330,29 @@ describe("seat exec", () => {
       });
       expect(printed(ctx)).not.toMatch(/could not be renewed/);
     }
+  });
+
+  test("a renewal after the session left the state takes no fresh hold", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued(),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const statePath = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    vi.useFakeTimers();
+    try {
+      seatChild.run = async () => {
+        // Another shell released the session meanwhile (catalyst seat release clears the state).
+        rmSync(statePath, { force: true });
+        await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS + 1000);
+        return 0;
+      };
+      expect(await run(ctx, "exec", ["--size", "big", "--harness", "claude"], ["claude"])).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(calls.filter((c) => c.path === "/api/v1/agent/credential-checkout")).toHaveLength(1);
+    expect(printed(ctx)).toMatch(/could not be renewed/);
+    expect(existsSync(statePath)).toBe(false);
   });
 
   test("needs a command after --", async () => {
