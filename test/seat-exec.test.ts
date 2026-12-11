@@ -164,20 +164,102 @@ describe("seat exec", () => {
     expect(printed(ctx)).not.toContain(SECRET);
   });
 
-  test("a Codex account without --codex-home is refused, the hold given back, and nothing runs", async () => {
+  test("--release on a Codex account removes its auth.json with the hold", async () => {
     const { ctx, calls } = seatCtx({
       "POST /api/v1/agent/credential-checkout": issued({
         provider: "codex",
         accountSlot: "slot-c",
-        credential: { provider: "codex", authKind: "codex_auth_json", authJson: "{}", generation: 1 },
+        credential: { provider: "codex", authKind: "codex_auth_json", authJson: JSON.stringify({ tokens: { access_token: SECRET } }), generation: 1 },
       }),
       "POST /api/v1/agent/credential-release": released,
       "GET /api/v1/coding-accounts": accounts,
     });
+    const home = join(ctx.home, "codex-release");
+    let seenDuringRun = false;
+    seatChild.run = async () => {
+      seenDuringRun = existsSync(join(home, "auth.json"));
+      return 0;
+    };
+    expect(await run(ctx, "exec", ["--provider", "codex", "--codex-home", home, "--release"], ["codex"])).toBe(0);
+    expect(seenDuringRun).toBe(true);
+    expect(existsSync(join(home, "auth.json"))).toBe(false);
+    expect(calls.some((c) => c.path === "/api/v1/agent/credential-release")).toBe(true);
+  });
+
+  test("a Codex ask without --codex-home is refused before any request, and nothing runs", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued() });
     fakeChild(0);
     await expect(run(ctx, "exec", ["--provider", "codex"], ["codex"])).rejects.toThrow(/--codex-home/);
     expect(child).toBeNull();
-    expect(calls.some((c) => c.path === "/api/v1/agent/credential-release")).toBe(true);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a held Codex session without --codex-home is refused before any request and keeps its hold", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued() });
+    const path = seedState(ctx, { provider: "codex", credentialProvider: "codex", accountSlot: "slot-c", label: "ChatGPT" });
+    fakeChild(0);
+    await expect(run(ctx, "exec", [], ["codex"])).rejects.toThrow(/--codex-home/);
+    expect(calls).toHaveLength(0);
+    expect(existsSync(path)).toBe(true);
+  });
+
+  test("a credential seat cannot deliver gives back a hold this exec took, but never one the session already had", async () => {
+    const gateway = { provider: "claude", authKind: "model_gateway_pass", pass: SECRET, gatewayBaseUrl: "https://g", expiresAtMs: ENDS, generation: 1 };
+    const fresh = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({ credential: gateway }),
+      "POST /api/v1/agent/credential-release": released,
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    fakeChild(0);
+    await expect(run(fresh.ctx, "exec", ["--provider", "claude"], ["claude"])).rejects.toThrow(/model_gateway_pass/);
+    expect(fresh.calls.some((c) => c.path === "/api/v1/agent/credential-release")).toBe(true);
+
+    const renewed = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({ outcome: "renewed", credential: gateway }),
+      "POST /api/v1/agent/credential-release": released,
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const path = seedState(renewed.ctx);
+    await expect(run(renewed.ctx, "exec", [], ["claude"])).rejects.toThrow(/model_gateway_pass/);
+    expect(renewed.calls.some((c) => c.path === "/api/v1/agent/credential-release")).toBe(false);
+    expect(existsSync(path)).toBe(true);
+    expect(child).toBeNull();
+  });
+
+  test("a checkout flag that disagrees with a live held session is refused, never dropped", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued() });
+    seedState(ctx);
+    fakeChild(0);
+    for (const flags of [
+      ["--provider", "codex", "--codex-home", join(ctx.home, "cx")],
+      ["--provider", "claude", "--account", "Other"],
+      ["--size", "big", "--harness", "claude"],
+    ]) {
+      await expect(run(ctx, "exec", flags, ["claude"])).rejects.toThrow(/this state holds Work Max \(slot-b\)/);
+    }
+    expect(calls).toHaveLength(0);
+    expect(child).toBeNull();
+    // Agreeing flags renew the held session.
+    expect(await run(ctx, "exec", ["--provider", "claude", "--account", "Work Max"], ["claude"])).toBe(0);
+    expect(calls.find((c) => c.path === "/api/v1/agent/credential-checkout")!.body).toMatchObject({ sessionId: "sess-1", accountSlot: "slot-b" });
+  });
+
+  test("a lapsed held session gives way to a fresh checkout that honours the flags", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({
+        provider: "glm",
+        accountSlot: "slot-g",
+        credential: { provider: "glm", authKind: "anthropic_bearer", authToken: SECRET, generation: 1 },
+      }),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    seedState(ctx, { expiresAtMs: NOW - 1000 });
+    fakeChild(0);
+    expect(await run(ctx, "exec", ["--provider", "glm"], ["claude"])).toBe(0);
+    const body = calls.find((c) => c.path === "/api/v1/agent/credential-checkout")!.body as Record<string, unknown>;
+    expect(body.provider).toBe("glm");
+    expect(body.sessionId).not.toBe("sess-1");
+    expect(child!.env.ANTHROPIC_AUTH_TOKEN).toBe(SECRET);
   });
 
   test("a session this state holds is renewed on the same account", async () => {
