@@ -1,6 +1,19 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+
+// One test makes removing a leftover temp file fail, to prove the original error survives cleanup.
+const fsFault = vi.hoisted(() => ({ failTmpRemoval: false }));
+vi.mock("node:fs", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...real,
+    rmSync: (path: Parameters<typeof real.rmSync>[0], opts?: Parameters<typeof real.rmSync>[1]) => {
+      if (fsFault.failTmpRemoval && String(path).endsWith(".tmp") && real.existsSync(path)) throw new Error("cleanup refused");
+      return real.rmSync(path, opts);
+    },
+  };
+});
 import { parseArgs } from "../src/args";
 import { cmdSeat, seatStateFor, seatStatePath, type SeatState } from "../src/seat";
 import { makeCtx, tempHome, type TestCtx } from "./helpers";
@@ -289,6 +302,27 @@ describe("seat checkout", () => {
       expect(existsSync(lock)).toBe(false);
       expect(readdirSync(dirname(path)).filter((f) => f.includes(".stale."))).toEqual([]);
     }, 10_000);
+
+  test("a failed temp-file cleanup never hides the write or rename error", async () => {
+    let path = "";
+    const grant = issued();
+    const { ctx } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": () => {
+        mkdirSync(path, { recursive: true });
+        return grant();
+      },
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    path = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    fsFault.failTmpRemoval = true;
+    try {
+      expect(await run(ctx, ["checkout", "--provider", "claude"])).toBe(3);
+    } finally {
+      fsFault.failTmpRemoval = false;
+    }
+    expect(ctx.err.join("\n")).toMatch(/could not record it \((EISDIR|EEXIST|ENOTEMPTY|EPERM)[^)]*\)/);
+    expect(ctx.err.join("\n")).not.toContain("cleanup refused");
+  });
 
   test("a lapsed hold in the state does not block a new checkout", async () => {
     const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });

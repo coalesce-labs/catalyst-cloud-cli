@@ -257,7 +257,12 @@ function withStateLock<T>(path: string, fn: () => T): T {
   try {
     return fn();
   } finally {
-    rmSync(lock, { force: true });
+    // A failed unlock never replaces the error fn threw; a stale lock is cleared by the next writer.
+    try {
+      rmSync(lock, { force: true });
+    } catch {
+      // keep fn's own outcome
+    }
   }
 }
 
@@ -318,7 +323,11 @@ function writeSeatState(path: string, state: SeatState): void {
       writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600, flag: "wx" });
       renameSync(tmp, path);
     } catch (err) {
-      rmSync(tmp, { force: true });
+      try {
+        rmSync(tmp, { force: true });
+      } catch {
+        // keep the write or rename error: it is the one that says what went wrong
+      }
       throw err;
     }
   });
