@@ -84,6 +84,7 @@ describe("seat checkout", () => {
     expect(ctx.out.join("\n")).toMatch(/claude-2 \(slot-b\).*session seat-1, hold hold-1, ends 2026-12-12T01:00:00\.000Z \(in 4h 0m\)/);
     const path = seatStatePath(parseArgs(["seat", "status"]), ctx);
     expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
     expect(readFileSync(path, "utf8")).not.toContain(SECRET);
     expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ sessionId: "seat-1", accountSlot: "slot-b", label: "claude-2", holdId: "hold-1", expiresAtMs: ENDS });
   });
@@ -145,6 +146,17 @@ describe("seat checkout", () => {
     seedState(ctx);
     await expect(run(ctx, ["checkout", "--provider", "claude"])).rejects.toThrow(/already holds claude-2 \(slot-b\) for session sess-1.*seat renew or catalyst seat release/);
     expect(calls).toHaveLength(0);
+  });
+
+  test("a leftover temp file with a loose mode never receives the session", async () => {
+    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    const path = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o755 });
+    writeFileSync(`${path}.${process.pid}.tmp`, "stale", { mode: 0o644 });
+    expect(await run(ctx, ["checkout", "--provider", "claude", "--session-id", "s4"])).toBe(0);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
+    expect(existsSync(`${path}.${process.pid}.tmp`)).toBe(false);
   });
 
   test("a lapsed hold in the state does not block a new checkout", async () => {

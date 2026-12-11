@@ -151,9 +151,12 @@ export function readSeatState(path: string): SeatState | null {
 
 function writeSeatState(path: string, state: SeatState): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  chmodSync(dirname(path), 0o700);
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-  chmodSync(tmp, 0o600);
+  // A leftover temp file could carry a looser mode; remove it so `wx` creates a fresh file at 600
+  // before any byte is written.
+  rmSync(tmp, { force: true });
+  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600, flag: "wx" });
   renameSync(tmp, path);
 }
 
