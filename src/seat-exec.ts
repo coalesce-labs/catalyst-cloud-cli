@@ -163,7 +163,8 @@ async function obtain(
   verb: string,
   args: ParsedArgs,
   ctx: Ctx,
-  opts: { renewHeld?: boolean } = {},
+  /** `renewHeld`: renew only this session, the one this exec holds, by the state alone. */
+  opts: { renewHeld?: string } = {},
 ): Promise<Obtained | number> {
   const { path, held: state } = seatStateFor(args, ctx);
   const flagged = sessionIdFlag(args);
@@ -171,10 +172,11 @@ async function obtain(
   let same = state !== null && (flagged === undefined || flagged === state.sessionId);
   // The in-process renewal renews the session it just wrote, by its state alone: the checkout
   // flags that drew it are never compared again.
-  if (opts.renewHeld === true && !same) throw new CliError("seat exec: the held session left this state", "seat-state-moved");
+  if (opts.renewHeld !== undefined && (!same || state?.sessionId !== opts.renewHeld))
+    throw new CliError("seat exec: the held session left this state", "seat-state-moved");
   // A checkout flag that disagrees with the held session is never dropped silently: a live hold is
   // refused by name, and a lapsed one is replaced by a fresh checkout that honours the flags.
-  if (opts.renewHeld !== true && same && state !== null && heldSessionDisagrees(args, state)) {
+  if (opts.renewHeld === undefined && same && state !== null && heldSessionDisagrees(args, state)) {
     if (live(state, ctx))
       throw new UsageError(
         `this state holds ${name(state.label, state.accountSlot)} (${state.provider}) for session ${state.sessionId}; ` +
@@ -279,7 +281,7 @@ export async function execWithCredential(args: ParsedArgs, ctx: Ctx, command: st
   };
   const renewNow = async () => {
     try {
-      const again = await obtain("exec", args, quiet(ctx), { renewHeld: true });
+      const again = await obtain("exec", args, quiet(ctx), { renewHeld: got.sessionId });
       // The command exited while this renewal was in flight: change nothing after it.
       if (stopped) return;
       if (typeof again === "number") throw new Error("refused");

@@ -307,7 +307,6 @@ describe("seat exec", () => {
     ]) {
       const { ctx, calls } = seatCtx({
         "POST /api/v1/agent/credential-checkout": issued({ outcome: "issued" }),
-        // No label on the first read: the state's label is then null, and the renewal must not care.
         "GET /api/v1/coding-accounts": accounts,
       });
       vi.useFakeTimers();
@@ -353,6 +352,27 @@ describe("seat exec", () => {
     expect(calls.filter((c) => c.path === "/api/v1/agent/credential-checkout")).toHaveLength(1);
     expect(printed(ctx)).toMatch(/could not be renewed/);
     expect(existsSync(statePath)).toBe(false);
+  });
+
+  test("a renewal after another session replaced the state renews neither session", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued(),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    vi.useFakeTimers();
+    try {
+      seatChild.run = async () => {
+        // Another exec took a new session in the same state file meanwhile.
+        seedState(ctx, { sessionId: "someone-else", holdId: "hold-other" });
+        await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS + 1000);
+        return 0;
+      };
+      expect(await run(ctx, "exec", ["--provider", "claude"], ["claude"])).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(calls.filter((c) => c.path === "/api/v1/agent/credential-checkout")).toHaveLength(1);
+    expect(printed(ctx)).toMatch(/could not be renewed/);
   });
 
   test("needs a command after --", async () => {
