@@ -204,6 +204,20 @@ describe("seat exec", () => {
     expect(printed(ctx)).toMatch(/seat exec refused: account_slot_unavailable/);
   });
 
+  test("a live hold that is refused says only why, not that it ended", async () => {
+    const { ctx } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": () =>
+        Response.json({ outcome: "refused", reason: "slot_no_longer_eligible", detail: "walled", provider: "claude" }, { status: 409 }),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    seedState(ctx);
+    fakeChild(0);
+    expect(await run(ctx, "exec", [], ["claude"])).toBe(2);
+    expect(child).toBeNull();
+    expect(printed(ctx)).toMatch(/seat exec refused: slot_no_longer_eligible: walled/);
+    expect(printed(ctx)).not.toMatch(/ended/);
+  });
+
   test("needs a command after --", async () => {
     const { ctx } = seatCtx({});
     await expect(run(ctx, "exec", ["--provider", "claude"])).rejects.toThrow(/needs a command/);
