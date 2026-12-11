@@ -1,30 +1,322 @@
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { describe, expect, test } from "vitest";
 import { parseArgs } from "../src/args";
-import { cmdSeat } from "../src/seat";
-import { makeCtx, tempHome } from "./helpers";
+import { cmdSeat, seatStatePath, type SeatState } from "../src/seat";
+import { makeCtx, tempHome, type TestCtx } from "./helpers";
+
+const SECRET = "sk-ant-oat01-fixture-secret-value";
+const NOW = Date.parse("2026-12-11T21:00:00Z");
+const ENDS = NOW + 4 * 3_600_000;
+
+const ACCOUNTS = {
+  accounts: [
+    { accountSlot: "slot-a", provider: "claude", label: "claude-1", email: "one@example.test" },
+    { accountSlot: "slot-b", provider: "claude", label: "claude-2", email: "two@example.test" },
+    { accountSlot: "slot-c", provider: "codex", label: "claude-2" },
+    { accountSlot: "slot-d", provider: "claude", label: "claude-4" },
+  ],
+};
+
+type Call = { method: string; path: string; query: URLSearchParams; body: unknown };
+
+/** A ctx whose fetch answers by route; every call is recorded. */
+function seatCtx(routes: Record<string, (call: Call) => Response>): { ctx: TestCtx; calls: Call[] } {
+  const ctx = makeCtx(tempHome(), { now: () => new Date(NOW) });
+  ctx.env.SEAT_KEY = "workstation-key";
+  ctx.env.CATALYST_CLOUD_BASE_URL = "https://cloud.example.test";
+  const calls: Call[] = [];
+  ctx.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const call: Call = {
+      method: init?.method ?? "GET",
+      path: url.pathname,
+      query: url.searchParams,
+      body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined,
+    };
+    calls.push(call);
+    const route = routes[`${call.method} ${call.path}`];
+    if (!route) return new Response("not found", { status: 404 });
+    return route(call);
+  };
+  return { ctx, calls };
+}
+
+const accounts = () => Response.json(ACCOUNTS);
+const issued = (over: Record<string, unknown> = {}) => () =>
+  Response.json({
+    outcome: "issued",
+    provider: "claude",
+    credentialProvider: "claude",
+    accountSlot: "slot-b",
+    holdId: "hold-1",
+    expiresAtMs: ENDS,
+    principal: { kind: "user", id: "u1" },
+    credential: { provider: "claude", authKind: "claude_setup_token", setupToken: SECRET, generation: 1 },
+    ...over,
+  });
+
+function run(ctx: TestCtx, argv: string[]): Promise<number> {
+  return cmdSeat(parseArgs(["seat", ...argv, "--key-env", "SEAT_KEY"]), ctx);
+}
+
+function printed(ctx: TestCtx): string {
+  return [...ctx.out, ...ctx.err].join("\n");
+}
+
+function seedState(ctx: TestCtx, state: Partial<SeatState> = {}, name = "default"): string {
+  const path = seatStatePath(parseArgs(["seat", "status", ...(name === "default" ? [] : ["--state", name])]), ctx);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(
+    path,
+    JSON.stringify({ sessionId: "sess-1", provider: "claude", credentialProvider: "claude", accountSlot: "slot-b", label: "claude-2", holdId: "hold-1", expiresAtMs: ENDS, ...state }),
+  );
+  return path;
+}
 
 describe("seat checkout", () => {
-  test("sends a providerless sized draw and prints its credential envelope with a session id", async () => {
-    const home = tempHome();
-    const ctx = makeCtx(home);
-    ctx.env.CATALYST_CLOUD_WORKSTATION_TOKEN = "workstation-key";
-    ctx.env.CATALYST_CLOUD_BASE_URL = "https://cloud.example.test";
-    const calls: Array<{ url: string; init: RequestInit }> = [];
-    ctx.fetch = async (input, init) => {
-      calls.push({ url: String(input), init: init! });
-      return Response.json({ outcome: "issued", provider: "claude", model: "opus", credential: { setupToken: "secret" } });
-    };
-    const args = parseArgs(["seat", "checkout", "--size", "big", "--harness", "claude,codex", "--session-id", "seat-1", "--key-env", "CATALYST_CLOUD_WORKSTATION_TOKEN"]);
-    expect(await cmdSeat(args, ctx)).toBe(0);
-    expect(calls).toHaveLength(1);
-    expect(new URL(calls[0]!.url).pathname).toBe("/api/v1/agent/credential-checkout");
-    expect(JSON.parse(calls[0]!.init.body as string)).toEqual({ sessionId: "seat-1", size: "big", harnesses: ["claude", "codex"] });
-    expect(new Headers(calls[0]!.init.headers).get("authorization")).toBe("Bearer workstation-key");
-    expect(JSON.parse(ctx.out[0]!)).toMatchObject({ provider: "claude", model: "opus", sessionId: "seat-1" });
+  test("a sized draw keeps the credential off the terminal and keeps the session in a mode-600 state file", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    expect(await run(ctx, ["checkout", "--size", "big", "--harness", "claude,codex", "--session-id", "seat-1"])).toBe(0);
+    const post = calls.find((c) => c.path === "/api/v1/agent/credential-checkout")!;
+    expect(post.body).toEqual({ sessionId: "seat-1", size: "big", harnesses: ["claude", "codex"] });
+    expect(printed(ctx)).not.toContain(SECRET);
+    expect(ctx.out.join("\n")).toMatch(/claude-2 \(slot-b\).*session seat-1, hold hold-1, ends 2026-12-12T01:00:00\.000Z \(in 4h 0m\)/);
+    const path = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(readFileSync(path, "utf8")).not.toContain(SECRET);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toMatchObject({ sessionId: "seat-1", accountSlot: "slot-b", label: "claude-2", holdId: "hold-1", expiresAtMs: ENDS });
   });
 
-  test("rejects a missing harness before any request", async () => {
-    const ctx = makeCtx(tempHome());
-    await expect(cmdSeat(parseArgs(["seat", "checkout", "--size", "big"]), ctx)).rejects.toThrow(/harness/);
+  test("sends the bearer from --key-env and prints the whole envelope only with --print-credential", async () => {
+    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    let auth: string | null = null;
+    const inner = ctx.fetch;
+    ctx.fetch = async (input, init) => {
+      auth = new Headers(init?.headers).get("authorization");
+      return inner(input, init);
+    };
+    expect(await run(ctx, ["checkout", "--size", "big", "--harness", "claude", "--session-id", "seat-1", "--print-credential"])).toBe(0);
+    expect(auth).toBe("Bearer workstation-key");
+    expect(JSON.parse(ctx.out[0]!)).toMatchObject({ sessionId: "seat-1", label: "claude-2", credential: { setupToken: SECRET } });
   });
+
+  test("--json prints the hold without the credential", async () => {
+    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    expect(await cmdSeat(parseArgs(["seat", "checkout", "--provider", "claude", "--session-id", "s", "--key-env", "SEAT_KEY", "--json"]), ctx)).toBe(0);
+    const out = JSON.parse(ctx.out[0]!);
+    expect(out).toEqual({ outcome: "issued", sessionId: "s", provider: "claude", credentialProvider: "claude", accountSlot: "slot-b", label: "claude-2", holdId: "hold-1", expiresAtMs: ENDS });
+    expect(printed(ctx)).not.toContain(SECRET);
+  });
+
+  test("takes a provider and an account by its exact label, within that provider", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    expect(await run(ctx, ["checkout", "--provider", "claude", "--account", "claude-2", "--session-id", "s2"])).toBe(0);
+    expect(calls.find((c) => c.method === "POST")!.body).toEqual({ sessionId: "s2", provider: "claude", accountSlot: "slot-b" });
+    expect(ctx.out.join("\n")).toContain("claude-2 (slot-b)");
+    expect(printed(ctx)).not.toContain(SECRET);
+  });
+
+  test("never names an account by its email, and sends nothing when the label is unknown", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    await expect(run(ctx, ["checkout", "--provider", "claude", "--account", "two@example.test"])).rejects.toThrow(/no claude account is labelled/);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  test("--account needs --provider", async () => {
+    const { ctx, calls } = seatCtx({});
+    await expect(run(ctx, ["checkout", "--account", "claude-2", "--size", "big", "--harness", "claude"])).rejects.toThrow(/--account needs --provider/);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a refusal names its reason and detail, exits non-zero and keeps no state", async () => {
+    const { ctx } = seatCtx({
+      "GET /api/v1/coding-accounts": accounts,
+      "POST /api/v1/agent/credential-checkout": () =>
+        Response.json({ outcome: "refused", reason: "account_slot_unavailable", provider: "claude", credentialProvider: "claude", detail: "walled" }, { status: 409 }),
+    });
+    expect(await run(ctx, ["checkout", "--provider", "claude", "--account", "claude-4"])).toBe(2);
+    expect(ctx.err.join("\n")).toBe("seat checkout refused: account_slot_unavailable: walled");
+    expect(existsSync(seatStatePath(parseArgs(["seat", "status"]), ctx))).toBe(false);
+  });
+
+  test("refuses to start a second session over a live hold in the same state, before any request", async () => {
+    const { ctx, calls } = seatCtx({});
+    seedState(ctx);
+    await expect(run(ctx, ["checkout", "--provider", "claude"])).rejects.toThrow(/already holds claude-2 \(slot-b\) for session sess-1.*seat renew or catalyst seat release/);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("a lapsed hold in the state does not block a new checkout", async () => {
+    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    seedState(ctx, { expiresAtMs: NOW - 1 });
+    expect(await run(ctx, ["checkout", "--provider", "claude"])).toBe(0);
+  });
+
+  test("seats sharing a home keep separate state files", async () => {
+    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    seedState(ctx);
+    expect(await run(ctx, ["checkout", "--provider", "claude", "--state", "seat-two", "--session-id", "s3"])).toBe(0);
+    const other = seatStatePath(parseArgs(["seat", "status", "--state", "seat-two"]), ctx);
+    expect(JSON.parse(readFileSync(other, "utf8")).sessionId).toBe("s3");
+    ctx.env.CATALYST_SEAT_STATE = "seat-two";
+    expect(seatStatePath(parseArgs(["seat", "status"]), ctx)).toBe(other);
+    expect(() => seatStatePath(parseArgs(["seat", "status", "--state", "../x"]), ctx)).toThrow(/--state/);
+  });
+
+  test("rejects a missing harness on a sized draw before any request", async () => {
+    const { ctx, calls } = seatCtx({});
+    await expect(run(ctx, ["checkout", "--size", "big"])).rejects.toThrow(/harness/);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("seat preview", () => {
+  const explain = (over: Record<string, unknown> = {}) => () =>
+    Response.json({
+      provider: "claude",
+      credentialProvider: "claude",
+      wouldIssue: true,
+      outcome: "issue",
+      candidate: { accountSlot: "slot-a", probability: 0.4, window5h: { usedPercent: 12 }, window7d: { usedPercent: 30.4 } },
+      considered: [
+        { accountSlot: "slot-a", eligible: true, reasons: [] },
+        { accountSlot: "slot-b", eligible: true, reasons: [] },
+        { accountSlot: "slot-d", eligible: false, reasons: ["walled"] },
+      ],
+      ...over,
+    });
+
+  test("reads the explain route with the checkout's ask and names the account it would hold", async () => {
+    const { ctx, calls } = seatCtx({ "GET /api/v1/coding-accounts/explain": explain(), "GET /api/v1/coding-accounts": accounts });
+    expect(await run(ctx, ["preview", "--size", "big", "--harness", "claude,codex"])).toBe(0);
+    const q = calls.find((c) => c.path === "/api/v1/coding-accounts/explain")!.query;
+    expect(Object.fromEntries(q)).toEqual({ size: "big", harnesses: "claude,codex" });
+    expect(ctx.out).toEqual(["would issue claude account claude-1 (slot-a): chance 40%, used 5h 12%, 7d 30%"]);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  test("sends the live session so the preview applies its renew rule", async () => {
+    const { ctx, calls } = seatCtx({ "GET /api/v1/coding-accounts/explain": explain({ outcome: "renew" }), "GET /api/v1/coding-accounts": accounts });
+    seedState(ctx);
+    expect(await run(ctx, ["preview", "--provider", "claude"])).toBe(0);
+    expect(calls[0]!.query.get("sessionId")).toBe("sess-1");
+  });
+
+  test("a named account the cloud refuses exits non-zero with its reason", async () => {
+    const { ctx, calls } = seatCtx({
+      "GET /api/v1/coding-accounts": accounts,
+      "GET /api/v1/coding-accounts/explain": explain({ wouldIssue: false, outcome: "refuse", refusedReason: "account_slot_unavailable", refusedDetail: "walled", candidate: null }),
+    });
+    expect(await run(ctx, ["preview", "--provider", "claude", "--account", "claude-4"])).toBe(2);
+    expect(calls.find((c) => c.path.endsWith("/explain"))!.query.get("accountSlot")).toBe("slot-d");
+    expect(ctx.out).toEqual(["would refuse claude: account_slot_unavailable: walled"]);
+  });
+
+  test("on a cloud that ignores accountSlot, the named account's own entry decides", async () => {
+    const { ctx } = seatCtx({ "GET /api/v1/coding-accounts/explain": explain(), "GET /api/v1/coding-accounts": accounts });
+    expect(await run(ctx, ["preview", "--provider", "claude", "--account", "claude-4"])).toBe(2);
+    expect(ctx.out).toEqual(["would refuse claude account claude-4 (slot-d): account_slot_unavailable: walled"]);
+    const ok = seatCtx({ "GET /api/v1/coding-accounts/explain": explain(), "GET /api/v1/coding-accounts": accounts });
+    expect(await run(ok.ctx, ["preview", "--provider", "claude", "--account", "claude-2"])).toBe(0);
+    expect(ok.ctx.out).toEqual(["would issue claude account claude-2 (slot-b)"]);
+  });
+});
+
+describe("seat status", () => {
+  const holds = (list: unknown[]) => () => Response.json({ observedAtMs: NOW, holds: list });
+  const hold = {
+    sessionId: "sess-1",
+    holdId: "hold-1",
+    accountSlot: "slot-b",
+    label: "claude-2",
+    provider: "claude",
+    expiresAtMs: NOW + 20 * 60_000,
+    expiresInMs: 20 * 60_000,
+    lapsingSoon: true,
+    usage: { fiveHourPercent: 12.2, sevenDayPercent: null, fiveHourResetsAtMs: null, sevenDayResetsAtMs: null, observedAtMs: NOW },
+  };
+
+  test("asks for this state's session and marks a hold about to lapse", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-status": holds([hold]) });
+    seedState(ctx);
+    expect(await run(ctx, ["status"])).toBe(0);
+    expect(calls[0]!.body).toEqual({ sessionId: "sess-1" });
+    expect(ctx.out).toEqual([
+      "LAPSING SOON: claude account claude-2 (slot-b): session sess-1, hold hold-1, ends 2026-12-11T21:20:00.000Z (in 20m); used 5h 12%, 7d unknown",
+    ]);
+  });
+
+  test("--all asks for every live hold of yours, which is how a forgotten hold is found", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-status": holds([]) });
+    seedState(ctx);
+    expect(await run(ctx, ["status", "--all"])).toBe(0);
+    expect(calls[0]!.body).toEqual({});
+    expect(ctx.out).toEqual(["no live hold for any of your sessions"]);
+  });
+
+  test("a cloud without the status route says it needs a newer cloud", async () => {
+    const { ctx } = seatCtx({});
+    await expect(run(ctx, ["status", "--session-id", "x"])).rejects.toThrow(/needs a newer Catalyst Cloud/);
+  });
+});
+
+describe("seat renew and release", () => {
+  test("renew is the checkout again for the same session, provider and account, and moves the end time", async () => {
+    const later = ENDS + 3_600_000;
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({ outcome: "renewed", expiresAtMs: later }),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const path = seedState(ctx);
+    expect(await run(ctx, ["renew"])).toBe(0);
+    expect(calls.find((c) => c.method === "POST")!.body).toEqual({ sessionId: "sess-1", provider: "claude", accountSlot: "slot-b" });
+    expect(ctx.out[0]).toMatch(/^renewed claude account claude-2 \(slot-b\): session sess-1, hold hold-1, ends 2026-12-12T02:00:00\.000Z/);
+    expect(JSON.parse(readFileSync(path, "utf8")).expiresAtMs).toBe(later);
+    expect(printed(ctx)).not.toContain(SECRET);
+  });
+
+  test("renew with nothing held says what it needs", async () => {
+    const { ctx } = seatCtx({});
+    await expect(run(ctx, ["renew"])).rejects.toThrow(/nothing to renew/);
+  });
+
+  test("release gives back the state's hold and forgets the session", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-release": () => Response.json({ outcome: "released", accountSlot: "slot-b", holdId: "hold-1" }),
+    });
+    const path = seedState(ctx);
+    expect(await run(ctx, ["release"])).toBe(0);
+    expect(calls[0]!.body).toEqual({ accountSlot: "slot-b", holdId: "hold-1" });
+    expect(ctx.out).toEqual(["released claude-2 (slot-b): hold hold-1, session sess-1"]);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  test("release of another session reads its holds from status and releases each", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-status": () =>
+        Response.json({ observedAtMs: NOW, holds: [{ sessionId: "other", holdId: "h9", accountSlot: "slot-a", label: "claude-1", provider: "claude", expiresAtMs: ENDS, expiresInMs: 1, lapsingSoon: false }] }),
+      "POST /api/v1/agent/credential-release": () => Response.json({ outcome: "already-released", accountSlot: "slot-a", holdId: "h9" }),
+    });
+    const path = seedState(ctx);
+    expect(await run(ctx, ["release", "--session-id", "other"])).toBe(0);
+    expect(calls.map((c) => c.path)).toEqual(["/api/v1/agent/credential-status", "/api/v1/agent/credential-release"]);
+    expect(ctx.out).toEqual(["already-released claude-1 (slot-a): hold h9, session other"]);
+    expect(existsSync(path)).toBe(true);
+  });
+
+  test("a release the cloud rejects names why, exits non-zero and keeps the state", async () => {
+    const { ctx } = seatCtx({
+      "POST /api/v1/agent/credential-release": () => Response.json({ outcome: "rejected", reason: "not_your_hold" }, { status: 403 }),
+    });
+    const path = seedState(ctx);
+    expect(await run(ctx, ["release"])).toBe(2);
+    expect(ctx.err).toEqual(["seat release refused: not_your_hold"]);
+    expect(existsSync(path)).toBe(true);
+  });
+});
+
+test("an unknown seat action prints the usage", async () => {
+  const { ctx } = seatCtx({});
+  await expect(cmdSeat(parseArgs(["seat", "exec"]), ctx)).rejects.toThrow(/seat <checkout/);
 });

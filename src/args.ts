@@ -427,8 +427,13 @@ export const FLAG_TABLES: Record<string, FlagTable> = {
     size: { value: true, help: "model size: big or med" },
     stage: { value: true, help: "sized relay stage; defaults from size" },
     harness: { value: true, help: "comma-separated runnable harnesses" },
-    "session-id": { value: true, help: "stable id for this local session; generated when omitted" },
+    "session-id": { value: true, help: "stable id for this local session; generated when omitted, then kept in the state file" },
     "key-env": { value: true, help: "read the bearer from this environment variable, never argv" },
+    provider: { value: true, help: "checkout, preview, renew: the provider to draw from, such as claude or codex; omit for the sized cross-provider draw" },
+    account: { value: true, help: "checkout, preview: the account's label as catalyst accounts shows it (needs --provider; never an email)" },
+    "print-credential": { value: false, help: "checkout, renew: also print the credential; without it nothing prints it" },
+    all: { value: false, help: "status: every live hold of yours, not only this session's" },
+    state: { value: true, placeholder: "name", help: "the state file this seat keeps its session in (default: CATALYST_SEAT_STATE, else default)" },
   },
   env: {
     root: {
@@ -726,7 +731,8 @@ export const VERB_USAGE: Record<string, string> = {
   ask: "ask <raise --team --title [--context] [--option]... [--default] --blocks <ticket>...|--nothing-to-block [--ask-key] [--gates-pr <n>... --released-by <letter>... [--gates-label hold|hold:preview]... [--gates-repo <owner/name>]] | accept <askTicket> --answer <commentId> --role <role> | answer <askTicket> --proxy --quote <owner's exact words> [--option <letter>] --said-in <session or channel id> [--said-at <ISO-8601 time>] [--role <role>] | proxy [status|on|off] | disown <askTicket> | list [--anyone]> [--json]",
   ready: "ready [--onboarding] [--local-sync] [--json] [--offline]",
   accounts: "accounts [--all] [--json]",
-  seat: "seat checkout --size big|med --harness claude,codex,opencode [--session-id ID] [--stage STAGE] [--key-env NAME]",
+  seat:
+    "seat <checkout [--provider P [--account LABEL]] [--size big|med] [--stage STAGE] [--harness claude,codex,opencode] [--session-id ID] [--print-credential] | preview [as checkout] | status [--session-id ID|--all] | renew [--session-id ID --provider P] | release [--session-id ID]> [--state NAME] [--key-env NAME] [--json]",
   mcp: "mcp <add <name> --url URL <--auth none|--bearer SECRET_NAME|--header NAME=SECRET_NAME...>|list|remove <name>|status <name>> [--json]",
   team: "team <list|check <KEY>|check --all|map <KEY> [--stage role=StateName]... [--yes --plan-hash H]|adopt <KEY> [--undo] [--yes --plan-hash H]|migrate <KEY> [--choice sourceId=destinationId]... [--retire] [--yes --plan-hash H]|checklist <KEY>> [--json]",
   env: "env <inventory [path] | check <file> | migrate [catalyst.env.json] | draft [--root DIR] [--diff] [--write [--import-values]] | import [--root DIR] [--repo owner/name] [--yes] | shell [--root DIR] [--env-file FILE]... [--image REF] [--check]> [--json]   (THIS repository; no login, except import and --import-values, which sign in and store values — shell needs Docker and downloads Catalyst's image once)",
