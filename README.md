@@ -320,37 +320,6 @@ Add `--from-cache` to read this machine's local event cache instead, which pays 
 
 The replica is a Node process, not a service: the supported path is the plain command, and `skills/catalyst-onboard/references/local-sync.md` gives launchd and systemd examples for people who want the writer to survive a reboot.
 
-## Borrow a coding account for a local session
-
-`catalyst seat` lends a terminal session one of your workspace's coding accounts, so you do not log a tool in by hand. Catalyst Cloud picks the account, or you name one by the label `catalyst accounts` shows. The session holds the account until it gives it back, or for 4 hours after its last checkout or renewal. While it holds the account, the account counts against its concurrency cap and usage windows, exactly as a ticket's run does.
-
-```bash
-catalyst seat preview --provider claude --account "Work Max"   # what a checkout would get; takes nothing
-catalyst seat exec --provider claude -- claude                 # check out, run Claude Code on it, keep the hold
-catalyst seat status                                           # this session's hold; --all for every one of yours
-catalyst seat release                                          # give it back
-```
-
-Every verb accepts the same ask: `--provider P` with an optional `--account LABEL`, or a sized draw with `--size big|med` (or `--stage`) and `--harness claude,codex,opencode`. An account is named by its label, never by an email address. A refusal says why, for example `account_slot_unavailable: walled` or `not_your_account_slot`. A member can only borrow an account enrolled under their own email. An owner or admin can borrow any of the workspace's accounts.
-
-The credential never prints. `exec` puts it only in the command's environment, and `credential-file` writes it only to a mode-600 file:
-
-| Account | What `seat exec` sets | What `seat credential-file --out PATH` writes |
-| -- | -- | -- |
-| Claude | `CLAUDE_CODE_OAUTH_TOKEN` | `CLAUDE_CODE_OAUTH_TOKEN=...` |
-| GLM, Qwen, OpenRouter | `ANTHROPIC_AUTH_TOKEN` and the provider's `ANTHROPIC_BASE_URL` | the same two lines |
-| Codex | `CODEX_HOME`, after writing `auth.json` (mode 600) into the directory `--codex-home DIR` names | the `auth.json` itself |
-
-`exec` removes the caller's own `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_*`, `CODEX_HOME` and `OPENAI_API_KEY` before it starts the command, so the command cannot fall back to another login. It also sets `CATALYST_SEAT_SESSION`. Use a scratch directory for `--codex-home`, never your everyday `~/.codex`.
-
-**Renewal and lapse.** Each `exec` and `credential-file` renews the session's hold on the same account. While a command runs, `exec` renews the hold every hour, and rewrites a Codex `auth.json` 5 minutes before its access token ends. When the command exits, the hold is kept, so the next `exec` reuses the same account. Pass `--release` to give it back on exit. A session that stops renewing loses its hold 4 hours after the last renewal, and the account is free again. `status` marks a hold with under 30 minutes left as `LAPSING SOON`, and `status --all` finds a hold a crashed session left behind. What a lapse means for a command still running:
-
-- **Claude:** the token keeps working until the account's credential is replaced. The hold is the accounting, not the key.
-- **Codex:** the access token in `auth.json` is short-lived, and only a renewal through Catalyst Cloud refreshes it. When it ends, a lapsed Codex session stops.
-- **GLM and Qwen:** the key keeps working, as with Claude.
-
-A state file under `~/.local/state/catalyst/seat/` keeps the session id and its hold (never the credential), so `renew`, `status`, `release` and a second `exec` need no flags. `--session-id ID` or `--state NAME` keeps a second session apart.
-
 ## The skills
 
 | skill | what the person says | what it does | file |
