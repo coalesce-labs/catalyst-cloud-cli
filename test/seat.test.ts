@@ -271,18 +271,24 @@ describe("seat checkout", () => {
     expect(readFileSync(`${path}.lock`, "utf8")).toBe(String(process.pid));
   }, 15_000);
 
-  test("an old lock whose writer is gone is cleared", async () => {
-    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
-    const path = seatStatePath(parseArgs(["seat", "status"]), ctx);
-    mkdirSync(dirname(path), { recursive: true });
-    const lock = `${path}.lock`;
-    const old = new Date(Date.now() - 60_000);
-    writeFileSync(lock, "2147483646");
-    utimesSync(lock, old, old);
-    expect(await run(ctx, ["checkout", "--provider", "claude", "--session-id", "s6", "--state", "default"])).toBe(0);
-    expect(existsSync(lock)).toBe(false);
-    expect(readdirSync(dirname(path)).filter((f) => f.includes(".stale."))).toEqual([]);
-  });
+  for (const [what, content] of [
+    ["a gone pid", "2147483646"],
+    ["empty", ""],
+    ["garbage", "not-a-pid"],
+  ] as const)
+    test(`an old lock naming ${what} is cleared and the write goes through`, async () => {
+      const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+      const path = seatStatePath(parseArgs(["seat", "status"]), ctx);
+      mkdirSync(dirname(path), { recursive: true });
+      const lock = `${path}.lock`;
+      const old = new Date(Date.now() - 60_000);
+      writeFileSync(lock, content);
+      utimesSync(lock, old, old);
+      expect(await run(ctx, ["checkout", "--provider", "claude", "--session-id", "s6", "--state", "default"])).toBe(0);
+      expect(JSON.parse(readFileSync(path, "utf8")).sessionId).toBe("s6");
+      expect(existsSync(lock)).toBe(false);
+      expect(readdirSync(dirname(path)).filter((f) => f.includes(".stale."))).toEqual([]);
+    }, 10_000);
 
   test("a lapsed hold in the state does not block a new checkout", async () => {
     const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });

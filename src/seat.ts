@@ -239,17 +239,18 @@ function withStateLock<T>(path: string, fn: () => T): T {
   const lock = `${path}.lock`;
   const deadline = Date.now() + LOCK_WAIT_MS;
   for (;;) {
+    // Every pass, including one after a stale lock was moved aside, is bounded by the same deadline.
+    if (Date.now() > deadline)
+      throw new CliError(
+        `the seat state ${path} is locked by another catalyst seat command (${lock}); try again, or remove the lock if none is running`,
+        "seat-state-locked",
+      );
     try {
       writeFileSync(lock, String(process.pid), { mode: 0o600, flag: "wx" });
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
       if (takeStaleLock(lock)) continue;
-      if (Date.now() > deadline)
-        throw new CliError(
-          `the seat state ${path} is locked by another catalyst seat command (${lock}); try again, or remove the lock if none is running`,
-          "seat-state-locked",
-        );
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
     }
   }
@@ -264,13 +265,15 @@ function withStateLock<T>(path: string, fn: () => T): T {
  *  name first, and removed only if what was moved is still the stale lock that was read, so two
  *  waiters never both clear it and a fresh lock is never removed. */
 function takeStaleLock(lock: string): boolean {
-  let pid: number;
+  let raw: string;
   try {
     if (Date.now() - statSync(lock).mtimeMs <= LOCK_STALE_MS) return false;
-    pid = Number(readFileSync(lock, "utf8"));
+    raw = readFileSync(lock, "utf8");
   } catch {
     return true;
   }
+  // An old lock whose content names no live pid (empty, garbage, or a gone process) is stale.
+  const pid = Number(raw.trim());
   if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) return false;
   const aside = `${lock}.stale.${process.pid}.${randomUUID()}`;
   try {
@@ -284,7 +287,7 @@ function takeStaleLock(lock: string): boolean {
   } catch {
     return true;
   }
-  if (moved === String(pid)) rmSync(aside, { force: true });
+  if (moved === raw) rmSync(aside, { force: true });
   else {
     // Another waiter cleared the stale lock and took a fresh one: put that one back, untouched.
     try {
