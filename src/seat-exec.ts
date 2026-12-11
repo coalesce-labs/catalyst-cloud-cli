@@ -159,14 +159,22 @@ interface Obtained {
  * state holds, live or lapsed, is asked for again on the same account, so a refusal there means the
  * hold ended and could not be taken back.
  */
-async function obtain(verb: string, args: ParsedArgs, ctx: Ctx): Promise<Obtained | number> {
+async function obtain(
+  verb: string,
+  args: ParsedArgs,
+  ctx: Ctx,
+  opts: { renewHeld?: boolean } = {},
+): Promise<Obtained | number> {
   const { path, held: state } = seatStateFor(args, ctx);
   const flagged = sessionIdFlag(args);
   const client = api(args, ctx);
   let same = state !== null && (flagged === undefined || flagged === state.sessionId);
+  // The in-process renewal renews the session it just wrote, by its state alone: the checkout
+  // flags that drew it are never compared again.
+  if (opts.renewHeld === true && !same) throw new CliError("seat exec: the held session left this state", "seat-state-moved");
   // A checkout flag that disagrees with the held session is never dropped silently: a live hold is
   // refused by name, and a lapsed one is replaced by a fresh checkout that honours the flags.
-  if (same && state !== null && heldSessionDisagrees(args, state)) {
+  if (opts.renewHeld !== true && same && state !== null && heldSessionDisagrees(args, state)) {
     if (live(state, ctx))
       throw new UsageError(
         `this state holds ${name(state.label, state.accountSlot)} (${state.provider}) for session ${state.sessionId}; ` +
@@ -271,7 +279,7 @@ export async function execWithCredential(args: ParsedArgs, ctx: Ctx, command: st
   };
   const renewNow = async () => {
     try {
-      const again = await obtain("exec", args, quiet(ctx));
+      const again = await obtain("exec", args, quiet(ctx), { renewHeld: true });
       // The command exited while this renewal was in flight: change nothing after it.
       if (stopped) return;
       if (typeof again === "number") throw new Error("refused");

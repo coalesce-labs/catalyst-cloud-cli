@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { parseArgs } from "../src/args";
 import { cmdSeat, seatStatePath, type SeatState } from "../src/seat";
 import { nextRenewDelay, RENEW_EVERY_MS, seatChild } from "../src/seat-exec";
@@ -298,6 +298,38 @@ describe("seat exec", () => {
     expect(child).toBeNull();
     expect(printed(ctx)).toMatch(/seat exec refused: slot_no_longer_eligible: walled/);
     expect(printed(ctx)).not.toMatch(/ended/);
+  });
+
+  test("renews the held session while the command runs, for a sized draw and a named account alike", async () => {
+    for (const flags of [
+      ["--size", "big", "--harness", "claude"],
+      ["--provider", "claude", "--account", "Work Max"],
+    ]) {
+      const { ctx, calls } = seatCtx({
+        "POST /api/v1/agent/credential-checkout": issued({ outcome: "issued" }),
+        // No label on the first read: the state's label is then null, and the renewal must not care.
+        "GET /api/v1/coding-accounts": accounts,
+      });
+      vi.useFakeTimers();
+      try {
+        seatChild.run = async () => {
+          await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS + 1000);
+          return 0;
+        };
+        expect(await run(ctx, "exec", flags, ["claude"])).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      const posts = calls.filter((c) => c.path === "/api/v1/agent/credential-checkout");
+      expect(posts, flags.join(" ")).toHaveLength(2);
+      const first = posts[0]!.body as Record<string, unknown>;
+      expect(posts[1]!.body, flags.join(" ")).toEqual({
+        sessionId: first.sessionId,
+        provider: "claude",
+        accountSlot: "slot-b",
+      });
+      expect(printed(ctx)).not.toMatch(/could not be renewed/);
+    }
   });
 
   test("needs a command after --", async () => {
