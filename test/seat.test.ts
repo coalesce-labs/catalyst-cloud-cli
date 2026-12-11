@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { dirname } from "node:path";
 import { describe, expect, test } from "vitest";
 import { parseArgs } from "../src/args";
-import { cmdSeat, seatStatePath, type SeatState } from "../src/seat";
+import { cmdSeat, seatStateFor, seatStatePath, type SeatState } from "../src/seat";
 import { makeCtx, tempHome, type TestCtx } from "./helpers";
 
 const SECRET = "sk-ant-oat01-fixture-secret-value";
@@ -15,6 +15,8 @@ const ACCOUNTS = {
     { accountSlot: "slot-b", provider: "claude", label: "claude-2", email: "two@example.test" },
     { accountSlot: "slot-c", provider: "codex", label: "claude-2" },
     { accountSlot: "slot-d", provider: "claude", label: "claude-4" },
+    { accountSlot: "slot-e", provider: "claude", label: "Work" },
+    { accountSlot: "slot-f", provider: "claude", label: "work" },
   ],
 };
 
@@ -82,7 +84,8 @@ describe("seat checkout", () => {
     expect(post.body).toEqual({ sessionId: "seat-1", size: "big", harnesses: ["claude", "codex"] });
     expect(printed(ctx)).not.toContain(SECRET);
     expect(ctx.out.join("\n")).toMatch(/claude-2 \(slot-b\).*session seat-1, hold hold-1, ends 2026-12-12T01:00:00\.000Z \(in 4h 0m\)/);
-    const path = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    const path = seatStateFor(parseArgs(["seat", "status", "--session-id", "seat-1"]), ctx).path;
+    expect(path.endsWith("/catalyst/seat/session-seat-1.json")).toBe(true);
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
     expect(readFileSync(path, "utf8")).not.toContain(SECRET);
@@ -116,6 +119,12 @@ describe("seat checkout", () => {
     expect(calls.find((c) => c.method === "POST")!.body).toEqual({ sessionId: "s2", provider: "claude", accountSlot: "slot-b" });
     expect(ctx.out.join("\n")).toContain("claude-2 (slot-b)");
     expect(printed(ctx)).not.toContain(SECRET);
+  });
+
+  test("matches the label exactly, case included", async () => {
+    const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued({ accountSlot: "slot-f" }), "GET /api/v1/coding-accounts": accounts });
+    expect(await run(ctx, ["checkout", "--provider", "claude", "--account", "work", "--session-id", "s5"])).toBe(0);
+    expect(calls.find((c) => c.method === "POST")!.body).toMatchObject({ accountSlot: "slot-f" });
   });
 
   test("never names an account by its email, and sends nothing when the label is unknown", async () => {
@@ -153,10 +162,41 @@ describe("seat checkout", () => {
     const path = seatStatePath(parseArgs(["seat", "status"]), ctx);
     mkdirSync(dirname(path), { recursive: true, mode: 0o755 });
     writeFileSync(`${path}.${process.pid}.tmp`, "stale", { mode: 0o644 });
-    expect(await run(ctx, ["checkout", "--provider", "claude", "--session-id", "s4"])).toBe(0);
+    expect(await run(ctx, ["checkout", "--provider", "claude"])).toBe(0);
     expect(statSync(path).mode & 0o777).toBe(0o600);
     expect(statSync(dirname(path)).mode & 0o777).toBe(0o700);
     expect(existsSync(`${path}.${process.pid}.tmp`)).toBe(false);
+  });
+
+  test("a second named session never overwrites the first: each named session keeps its own file", async () => {
+    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued({ holdId: "hold-2" }), "GET /api/v1/coding-accounts": accounts });
+    const first = seedState(ctx);
+    expect(await run(ctx, ["checkout", "--provider", "claude", "--session-id", "sess-2"])).toBe(0);
+    expect(JSON.parse(readFileSync(first, "utf8"))).toMatchObject({ sessionId: "sess-1", holdId: "hold-1" });
+    const own = seatStateFor(parseArgs(["seat", "status", "--session-id", "sess-2"]), ctx).path;
+    expect(own).not.toBe(first);
+    expect(JSON.parse(readFileSync(own, "utf8"))).toMatchObject({ sessionId: "sess-2", holdId: "hold-2" });
+    expect(await run(ctx, ["renew", "--session-id", "sess-2", "--provider", "claude"])).toBe(0);
+    expect(JSON.parse(readFileSync(first, "utf8"))).toMatchObject({ sessionId: "sess-1", holdId: "hold-1" });
+  });
+
+  test("checkout and renew refuse to replace another session's live hold in a named state, before any request", async () => {
+    for (const verb of ["checkout", "renew"]) {
+      const { ctx, calls } = seatCtx({});
+      const path = seedState(ctx);
+      await expect(run(ctx, [verb, "--provider", "claude", "--session-id", "sess-2", "--state", "default"])).rejects.toThrow(
+        /already holds claude-2 \(slot-b\) for session sess-1.*pass --state NAME/,
+      );
+      expect(calls).toHaveLength(0);
+      expect(JSON.parse(readFileSync(path, "utf8")).sessionId).toBe("sess-1");
+    }
+  });
+
+  test("a --session-id the default state already holds works on that state", async () => {
+    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued({ outcome: "renewed", expiresAtMs: ENDS + 1 }), "GET /api/v1/coding-accounts": accounts });
+    const path = seedState(ctx);
+    expect(await run(ctx, ["renew", "--session-id", "sess-1"])).toBe(0);
+    expect(JSON.parse(readFileSync(path, "utf8")).expiresAtMs).toBe(ENDS + 1);
   });
 
   test("a lapsed hold in the state does not block a new checkout", async () => {

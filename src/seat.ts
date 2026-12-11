@@ -6,8 +6,9 @@
 // session, never the credential.
 //
 // The session id and its hold are kept in a mode-600 state file, so renew, status and release need
-// no flags. Seats that share a home directory each pass their own `--state NAME` (or set
-// CATALYST_SEAT_STATE), so one seat never renews or releases another's hold.
+// no flags. A `--session-id` with no `--state` keeps that session in its own file, so callers that
+// share a home and name their sessions never collide. `--state NAME` (or CATALYST_SEAT_STATE) picks a
+// file by name; checkout and renew refuse to replace a live hold of another session in it.
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -122,6 +123,31 @@ export function seatStatePath(args: ParsedArgs, ctx: Ctx): string {
     throw new UsageError("--state must be one token of at most 64 letters, digits, dots, underscores or hyphens");
   const root = ctx.env.XDG_STATE_HOME ?? join(ctx.home, ".local", "state");
   return join(root, "catalyst", "seat", `${name}.json`);
+}
+
+/**
+ * The state a verb works on. An explicit `--state` (or CATALYST_SEAT_STATE) names the file. Otherwise
+ * a `--session-id` uses the default file when it already holds that session, else that session's own
+ * file, so a second named session never overwrites the first.
+ */
+export function seatStateFor(args: ParsedArgs, ctx: Ctx): { path: string; held: SeatState | null } {
+  const base = seatStatePath(args, ctx);
+  const sessionId = sessionIdFlag(args);
+  if (flagString(args, "state") !== undefined || ctx.env.CATALYST_SEAT_STATE !== undefined || sessionId === undefined)
+    return { path: base, held: readSeatState(base) };
+  const named = readSeatState(base);
+  if (named?.sessionId === sessionId) return { path: base, held: named };
+  const own = join(dirname(base), `session-${sessionId}.json`);
+  return { path: own, held: readSeatState(own) };
+}
+
+/** checkout and renew never replace a live hold of another session: it would be forgotten. */
+function refuseOtherLiveHold(held: SeatState | null, sessionId: string | undefined, ctx: Ctx): void {
+  if (!live(held, ctx) || held.sessionId === sessionId) return;
+  throw new UsageError(
+    `this state already holds ${name(held.label, held.accountSlot)} for session ${held.sessionId} until ${new Date(held.expiresAtMs).toISOString()}; ` +
+      "run catalyst seat renew or catalyst seat release for it, or pass --state NAME to keep another session in its own file",
+  );
 }
 
 export function readSeatState(path: string): SeatState | null {
@@ -342,21 +368,16 @@ async function readHolds(
 // ── verbs ────────────────────────────────────────────────────────────────────────────────────────
 
 async function checkout(args: ParsedArgs, ctx: Ctx): Promise<number> {
-  const path = seatStatePath(args, ctx);
+  const { path, held } = seatStateFor(args, ctx);
   const flagged = sessionIdFlag(args);
-  const held = readSeatState(path);
-  if (flagged === undefined && live(held, ctx))
-    throw new UsageError(
-      `this state already holds ${name(held.label, held.accountSlot)} for session ${held.sessionId} until ${new Date(held.expiresAtMs).toISOString()}; ` +
-        "run catalyst seat renew or catalyst seat release, or pass --session-id or --state for another session",
-    );
+  refuseOtherLiveHold(held, flagged, ctx);
   const client = api(args, ctx);
   const body = await askBody(args, ctx, client);
   return issue("checkout", args, ctx, client, path, flagged ?? randomUUID(), body);
 }
 
 async function preview(args: ParsedArgs, ctx: Ctx): Promise<number> {
-  const held = readSeatState(seatStatePath(args, ctx));
+  const { held } = seatStateFor(args, ctx);
   const sessionId = sessionIdFlag(args) ?? (live(held, ctx) ? held.sessionId : undefined);
   const client = api(args, ctx);
   const body = await askBody(args, ctx, client);
@@ -405,7 +426,7 @@ async function status(args: ParsedArgs, ctx: Ctx): Promise<number> {
   const all = flagBool(args, "all");
   const flagged = sessionIdFlag(args);
   if (all && flagged !== undefined) throw new UsageError("pass --session-id or --all, not both");
-  const held = readSeatState(seatStatePath(args, ctx));
+  const { held } = seatStateFor(args, ctx);
   const sessionId = all ? undefined : (flagged ?? held?.sessionId);
   const client = api(args, ctx);
   const body = await readHolds(args, ctx, client, "seat status", sessionId);
@@ -430,11 +451,10 @@ async function status(args: ParsedArgs, ctx: Ctx): Promise<number> {
 }
 
 async function renew(args: ParsedArgs, ctx: Ctx): Promise<number> {
-  const path = seatStatePath(args, ctx);
-  const held = readSeatState(path);
-  const flagged = sessionIdFlag(args);
-  const sessionId = flagged ?? held?.sessionId;
+  const { path, held } = seatStateFor(args, ctx);
+  const sessionId = sessionIdFlag(args) ?? held?.sessionId;
   if (sessionId === undefined) throw new UsageError("nothing to renew: no session in this state; pass --session-id and --provider");
+  refuseOtherLiveHold(held, sessionId, ctx);
   const same = held !== null && held.sessionId === sessionId;
   const provider = flagString(args, "provider") ?? (same ? held.provider : undefined);
   if (provider === undefined) throw new UsageError("--provider is required to renew a session this state does not hold");
@@ -445,8 +465,7 @@ async function renew(args: ParsedArgs, ctx: Ctx): Promise<number> {
 }
 
 async function release(args: ParsedArgs, ctx: Ctx): Promise<number> {
-  const path = seatStatePath(args, ctx);
-  const held = readSeatState(path);
+  const { path, held } = seatStateFor(args, ctx);
   const sessionId = sessionIdFlag(args) ?? held?.sessionId;
   if (sessionId === undefined) throw new UsageError("nothing to release: no session in this state; pass --session-id");
   const client = api(args, ctx);
