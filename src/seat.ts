@@ -131,15 +131,29 @@ export function seatStatePath(args: ParsedArgs, ctx: Ctx): string {
  * a `--session-id` uses the default file when it already holds that session, else that session's own
  * file, so a second named session never overwrites the first.
  */
-export function seatStateFor(args: ParsedArgs, ctx: Ctx): { path: string; held: SeatState | null } {
+export function seatStateFor(
+  args: ParsedArgs,
+  ctx: Ctx,
+  opts: { tolerant?: boolean } = {},
+): { path: string; held: SeatState | null } {
+  // A verb that names its session explicitly (status, release --session-id) reads the state only as
+  // a convenience, so an unusable file never blocks the recovery the unusable-file error names.
+  const read = (path: string): SeatState | null => {
+    if (!opts.tolerant) return readSeatState(path);
+    try {
+      return readSeatState(path);
+    } catch {
+      return null;
+    }
+  };
   const base = seatStatePath(args, ctx);
   const sessionId = sessionIdFlag(args);
   if (flagString(args, "state") !== undefined || ctx.env.CATALYST_SEAT_STATE !== undefined || sessionId === undefined)
-    return { path: base, held: readSeatState(base) };
-  const named = readSeatState(base);
+    return { path: base, held: read(base) };
+  const named = read(base);
   if (named?.sessionId === sessionId) return { path: base, held: named };
   const own = join(dirname(base), `session-${sessionId}.json`);
-  return { path: own, held: readSeatState(own) };
+  return { path: own, held: read(own) };
 }
 
 /** checkout and renew never replace a live hold of another session: it would be forgotten. */
@@ -230,16 +244,7 @@ function withStateLock<T>(path: string, fn: () => T): T {
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      let age = 0;
-      try {
-        age = Date.now() - statSync(lock).mtimeMs;
-      } catch {
-        continue;
-      }
-      if (age > LOCK_STALE_MS) {
-        rmSync(lock, { force: true });
-        continue;
-      }
+      if (takeStaleLock(lock)) continue;
       if (Date.now() > deadline)
         throw new CliError(
           `the seat state ${path} is locked by another catalyst seat command (${lock}); try again, or remove the lock if none is running`,
@@ -252,6 +257,51 @@ function withStateLock<T>(path: string, fn: () => T): T {
     return fn();
   } finally {
     rmSync(lock, { force: true });
+  }
+}
+
+/** A lock is stale only when it is old AND its writer is gone. It is moved aside under a unique
+ *  name first, and removed only if what was moved is still the stale lock that was read, so two
+ *  waiters never both clear it and a fresh lock is never removed. */
+function takeStaleLock(lock: string): boolean {
+  let pid: number;
+  try {
+    if (Date.now() - statSync(lock).mtimeMs <= LOCK_STALE_MS) return false;
+    pid = Number(readFileSync(lock, "utf8"));
+  } catch {
+    return true;
+  }
+  if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) return false;
+  const aside = `${lock}.stale.${process.pid}.${randomUUID()}`;
+  try {
+    renameSync(lock, aside);
+  } catch {
+    return true;
+  }
+  let moved = "";
+  try {
+    moved = readFileSync(aside, "utf8");
+  } catch {
+    return true;
+  }
+  if (moved === String(pid)) rmSync(aside, { force: true });
+  else {
+    // Another waiter cleared the stale lock and took a fresh one: put that one back, untouched.
+    try {
+      renameSync(aside, lock);
+    } catch {
+      // A newer lock already sits there; the moved one belongs to a writer that will remove its own.
+    }
+  }
+  return true;
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
   }
 }
 
@@ -536,7 +586,7 @@ async function status(args: ParsedArgs, ctx: Ctx): Promise<number> {
   const all = flagBool(args, "all");
   const flagged = sessionIdFlag(args);
   if (all && flagged !== undefined) throw new UsageError("pass --session-id or --all, not both");
-  const { held } = seatStateFor(args, ctx);
+  const held = all ? null : seatStateFor(args, ctx, { tolerant: flagged !== undefined }).held;
   const sessionId = all ? undefined : (flagged ?? held?.sessionId);
   if (!all && sessionId === undefined)
     throw new UsageError("this state holds no session; pass --session-id ID for one session, or --all for every hold of yours");
@@ -577,7 +627,7 @@ async function renew(args: ParsedArgs, ctx: Ctx): Promise<number> {
 }
 
 async function release(args: ParsedArgs, ctx: Ctx): Promise<number> {
-  const { path, held } = seatStateFor(args, ctx);
+  const { path, held } = seatStateFor(args, ctx, { tolerant: sessionIdFlag(args) !== undefined });
   const sessionId = sessionIdFlag(args) ?? held?.sessionId;
   if (sessionId === undefined) throw new UsageError("nothing to release: no session in this state; pass --session-id");
   const client = api(args, ctx);

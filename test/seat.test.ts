@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { parseArgs } from "../src/args";
@@ -210,6 +210,24 @@ describe("seat checkout", () => {
     }
   });
 
+  test("an unreadable state never blocks the recovery its error names: status --all and release --session-id", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-status": () =>
+        Response.json({ observedAtMs: NOW, holds: [{ sessionId: "sess-1", holdId: "hold-1", accountSlot: "slot-b", label: "claude-2", provider: "claude", expiresAtMs: ENDS, expiresInMs: 1, lapsingSoon: false }] }),
+      "POST /api/v1/agent/credential-release": () => Response.json({ outcome: "released", accountSlot: "slot-b", holdId: "hold-1" }),
+    });
+    const path = seedState(ctx);
+    writeFileSync(path, "{not json");
+    expect(await run(ctx, ["status", "--all"])).toBe(0);
+    expect(calls[0]!.body).toEqual({});
+    expect(await run(ctx, ["status", "--session-id", "sess-1"])).toBe(0);
+    expect(calls[1]!.body).toEqual({ sessionId: "sess-1" });
+    expect(await run(ctx, ["release", "--session-id", "sess-1"])).toBe(0);
+    expect(calls.map((c) => c.path).slice(2)).toEqual(["/api/v1/agent/credential-status", "/api/v1/agent/credential-release"]);
+    expect(readFileSync(path, "utf8")).toBe("{not json");
+    await expect(run(ctx, ["status"])).rejects.toThrow(/cannot be used/);
+  });
+
   test("a state directory that cannot be used stops the checkout before any hold is asked for", async () => {
     const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
     const file = join(ctx.home, "not-a-dir");
@@ -236,6 +254,34 @@ describe("seat checkout", () => {
     expect(ctx.err.join("\n")).toMatch(/the hold was granted but .* could not record it .*catalyst seat release --session-id [0-9a-f-]+, or it lapses at 2026-12-12T01:00:00\.000Z/);
     expect(printed(ctx)).not.toContain(SECRET);
     expect(readdirSync(dirname(path)).filter((f) => f.endsWith(".tmp") || f.endsWith(".lock"))).toEqual([]);
+  });
+
+  test("a lock held by a live writer, however old, makes a writer wait and then report the grant it could not save", async () => {
+    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    const path = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(`${path}.lock`, String(process.pid));
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(`${path}.lock`, old, old);
+    const started = Date.now();
+    expect(await run(ctx, ["checkout", "--provider", "claude"])).toBe(3);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(4_500);
+    expect(ctx.err.join("\n")).toMatch(/locked by another catalyst seat command/);
+    expect(existsSync(path)).toBe(false);
+    expect(readFileSync(`${path}.lock`, "utf8")).toBe(String(process.pid));
+  }, 15_000);
+
+  test("an old lock whose writer is gone is cleared", async () => {
+    const { ctx } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued(), "GET /api/v1/coding-accounts": accounts });
+    const path = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    mkdirSync(dirname(path), { recursive: true });
+    const lock = `${path}.lock`;
+    const old = new Date(Date.now() - 60_000);
+    writeFileSync(lock, "2147483646");
+    utimesSync(lock, old, old);
+    expect(await run(ctx, ["checkout", "--provider", "claude", "--session-id", "s6", "--state", "default"])).toBe(0);
+    expect(existsSync(lock)).toBe(false);
+    expect(readdirSync(dirname(path)).filter((f) => f.includes(".stale."))).toEqual([]);
   });
 
   test("a lapsed hold in the state does not block a new checkout", async () => {
