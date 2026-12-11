@@ -403,6 +403,47 @@ describe("seat exec", () => {
     ]);
   });
 
+  test("a renewal the state cannot record keeps the live hold and the command running", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued(),
+      "POST /api/v1/agent/credential-release": released,
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const statePath = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    vi.useFakeTimers();
+    try {
+      seatChild.run = async () => {
+        // From here on the state write fails: its temp file path is a directory.
+        mkdirSync(`${statePath}.${process.pid}.tmp`, { recursive: true });
+        await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS + 1000);
+        return 7;
+      };
+      expect(await run(ctx, "exec", ["--provider", "claude"], ["claude"])).toBe(7);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(calls.filter((c) => c.path === "/api/v1/agent/credential-checkout")).toHaveLength(2);
+    expect(calls.filter((c) => c.path === "/api/v1/agent/credential-release")).toHaveLength(0);
+    expect(printed(ctx)).toMatch(/could not be renewed/);
+  });
+
+  test("--release keeps the record of the same session's newer hold", async () => {
+    const { ctx } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued(),
+      "POST /api/v1/agent/credential-release": released,
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const statePath = seatStatePath(parseArgs(["seat", "status"]), ctx);
+    seatChild.run = async () => {
+      const own = JSON.parse(readFileSync(statePath, "utf8")) as SeatState;
+      // Another shell checked the same session out again and saved its new hold here.
+      seedState(ctx, { sessionId: own.sessionId, holdId: "hold-2" });
+      return 0;
+    };
+    expect(await run(ctx, "exec", ["--provider", "claude", "--release"], ["claude"])).toBe(0);
+    expect((JSON.parse(readFileSync(statePath, "utf8")) as SeatState).holdId).toBe("hold-2");
+  });
+
   test("--release keeps the record of a newer hold saved to the same state meanwhile", async () => {
     const { ctx, calls } = seatCtx({
       "POST /api/v1/agent/credential-checkout": issued(),

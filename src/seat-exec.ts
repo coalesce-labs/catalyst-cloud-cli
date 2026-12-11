@@ -231,7 +231,7 @@ async function obtain(
     // renewed one stays recorded under its earlier end.
     if (got.fresh) await releaseQuietly(got, ctx);
     throw new CliError(
-      `seat ${verb}: ${path} could not record hold ${issued.holdId} (${err instanceof Error ? err.message : String(err)})`,
+      `seat ${verb}: ${path} could not record hold ${issued.holdId} of session ${sessionId} (${err instanceof Error ? err.message : String(err)})`,
       "seat-state-unsaved",
     );
   }
