@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16.55
+
+`catalyst seat` borrows one of your workspace's coding accounts for work on this machine, so a coding agent here can run on that account without anyone logging in to it. You can let Catalyst suggest an account, or name the one you want with `--provider <provider>` and `--account <label>`.
+
+- `catalyst seat preview` says which account a checkout would get, or why it would be refused, and takes nothing.
+- `catalyst seat checkout` holds an account for this machine's session. A hold lasts four hours unless it is renewed, so a forgotten one ends on its own.
+- `catalyst seat status` lists your holds and when each ends, and marks the ones ending within 30 minutes. `catalyst seat renew` extends a hold, and `catalyst seat release` gives it back.
+- `catalyst seat exec -- <command>` holds an account, runs the command with that account's login in its environment only, renews the hold while the command runs, and keeps the hold when the command exits so the next `exec` reuses it. Add `--release` to give it back when the command exits. For a Codex account, pass `--codex-home <directory>`: the login goes into that directory, never into your own Codex folder, and `--release` removes it again.
+- `catalyst seat credential-file --out <path>` writes the login to a file only you can read, for a launcher that reads it from there.
+- A state file of `catalyst seat` that cannot be read is never overwritten, because it may record a live hold. `catalyst seat status --all` and `catalyst seat release --session-id <id>` still work past it.
+
+The login never appears in the command's output or in your terminal. On a Catalyst Cloud that does not offer these commands yet, they stop with an error and hold nothing.
+
 ## 0.16.54
 
 `catalyst write edit <ticket>` changes an existing ticket. Like `write comment` and `write create`, the change is made by the Catalyst app. Give at least one of `--description <text>` (or `--stdin` to read the description from standard input), `--priority <0-4>` (0 none, 1 urgent, 2 high, 3 medium, 4 low), `--project <name or id>`, `--milestone <name or id>` and `--cycle current` or `--cycle <id>`. A blank value, a priority outside 0 to 4, or `--description` together with `--stdin` is refused before anything is sent.

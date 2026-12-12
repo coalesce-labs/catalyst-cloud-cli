@@ -1,6 +1,6 @@
 {
   "name": "@catalyst-cloud/cli",
-  "version": "0.16.54",
+  "version": "0.16.55",
   "description": "Set up Catalyst Cloud, check your tickets and manage your account from the command line.",
   "license": "MIT",
   "type": "module",
@@ -55,12 +55,12 @@
   },
   "dependencies": {
     "@catalyst-cloud/sdk": "0.16.24",
+    "@catalyst-cloud/sdk-replica-node": "0.16.24",
     "@clack/prompts": "1.8.1",
     "fast-string-width": "3.0.2",
     "fast-wrap-ansi": "0.2.2",
     "smol-toml": "^1.7.1",
-    "yaml": "^2.9.0",
-    "@catalyst-cloud/sdk-replica-node": "0.16.24"
+    "yaml": "^2.9.0"
   },
   "devDependencies": {
     "@catalyst-cloud/schema": "0.16.20",
