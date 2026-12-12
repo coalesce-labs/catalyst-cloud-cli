@@ -11,7 +11,7 @@
 - `catalyst seat credential-file --out <path>` writes the login to a file only you can read, for a launcher that reads it from there.
 - A state file of `catalyst seat` that cannot be read is never overwritten, because it may record a live hold. `catalyst seat status --all` and `catalyst seat release --session-id <id>` still work past it.
 
-The login never appears in the command's output or in your terminal. On a Catalyst Cloud that does not offer these commands yet, they stop with an error and hold nothing.
+`seat exec` and `seat credential-file` never print the login. `seat checkout` and `seat renew` print it only when you pass `--print-credential`. On a Catalyst Cloud that does not offer these commands yet, they stop with an error and hold nothing.
 
 ## 0.16.54
 
