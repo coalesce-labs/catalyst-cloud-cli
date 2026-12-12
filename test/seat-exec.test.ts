@@ -479,6 +479,38 @@ describe("seat exec", () => {
     expect(same.said[1]).toMatch(/renewed again/);
   });
 
+  test("a renewal still in flight when the command exits changes nothing after it, whichever way it ends", async () => {
+    for (const end of [down, issued({ outcome: "renewed" })]) {
+      const { ctx, calls } = seatCtx({ "GET /api/v1/coding-accounts": accounts });
+      const route = ctx.fetch;
+      let asked = 0;
+      let finish = () => {};
+      ctx.fetch = async (input, init) => {
+        if (!String(input).endsWith(CHECKOUT)) return route(input, init);
+        if (++asked === 1) return issued()();
+        await new Promise<void>((go) => (finish = go));
+        return end();
+      };
+      vi.useFakeTimers();
+      try {
+        seatChild.run = async () => {
+          await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS);
+          return 0;
+        };
+        expect(await run(ctx, "exec", ["--provider", "claude"], ["claude"])).toBe(0);
+        expect(asked).toBe(2);
+        const before = ctx.err.length;
+        finish();
+        await vi.advanceTimersByTimeAsync(3 * RENEW_EVERY_MS);
+        expect(asked).toBe(2);
+        expect(ctx.err.length).toBe(before);
+        expect(calls.some((c) => c.path.endsWith("credential-release"))).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
   test("only an unreached cloud, a cut-off answer, a 429 and a 5xx can pass by themselves", () => {
     const http = (status: number) => new CliError("x", "http", 2, status);
     expect([new MeError("x", "network"), new MeError("x", "shape"), new CliError("x", "network"), http(429), http(500), http(503)].map(canPass)).toEqual(Array(6).fill(true));
