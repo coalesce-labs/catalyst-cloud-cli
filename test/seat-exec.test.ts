@@ -3,7 +3,11 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { parseArgs } from "../src/args";
 import { cmdSeat, seatStatePath, type SeatState } from "../src/seat";
-import { nextRenewDelay, RENEW_EVERY_MS, seatChild } from "../src/seat-exec";
+import { writeConfig, type CustomerConfig } from "../src/config";
+import { CliError, MeError } from "../src/errors";
+import { resetDiscoveryCache } from "../src/oauth";
+import { canPass, nextRenewDelay, RENEW_EVERY_MS, RENEW_RETRY_MS, RENEW_RETRY_SPREAD_MS, retryDelay, seatChild } from "../src/seat-exec";
+import { retryAfterMs } from "../src/transport";
 import { makeCtx, tempHome, type TestCtx } from "./helpers";
 
 const SECRET = "sk-ant-oat01-exec-fixture-secret";
@@ -348,6 +352,349 @@ describe("seat exec", () => {
       });
       expect(printed(ctx)).not.toMatch(/could not be renewed/);
     }
+  });
+
+  // The renewals of one long command. `answers` are the checkout's answers in order, the first being
+  // the one exec starts with; the last repeats. `steps` are the waits while the command runs, and the
+  // result is how many checkouts had been asked for after each.
+  const CHECKOUT = "/api/v1/agent/credential-checkout";
+  async function longRun(flags: string[], answers: (() => Response)[], steps: number[], over: { env?: Record<string, string> } = {}) {
+    let n = 0;
+    const { ctx, calls } = seatCtx({
+      [`POST ${CHECKOUT}`]: () => answers[Math.min(n++, answers.length - 1)]!(),
+      "POST /api/v1/agent/credential-release": released,
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    Object.assign(ctx.env, over.env);
+    const asked: number[] = [];
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    vi.useFakeTimers();
+    try {
+      seatChild.run = async () => {
+        for (const ms of steps) {
+          await vi.advanceTimersByTimeAsync(ms);
+          asked.push(n);
+        }
+        return 7;
+      };
+      expect(await run(ctx, "exec", flags, ["claude"])).toBe(7);
+      const atExit = n;
+      await vi.advanceTimersByTimeAsync(3 * RENEW_EVERY_MS);
+      expect(n, "nothing is asked after the command exits").toBe(atExit);
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+    const posts = calls.filter((c) => c.path === CHECKOUT).map((c) => c.body as Record<string, unknown>);
+    // Everything after the line that names the hold exec started with.
+    return { ctx, calls, posts, asked, said: ctx.err.slice(1) };
+  }
+  const RETRY = RENEW_RETRY_MS + 0.5 * RENEW_RETRY_SPREAD_MS;
+  const down = (): Response => {
+    throw new TypeError("fetch failed");
+  };
+  const answer = (status: number, body: unknown, headers: Record<string, string> = {}) => () => Response.json(body, { status, headers });
+
+  test("a renewal that fails for a passing reason is tried again until it works, then goes back to the hour", async () => {
+    for (const flags of [
+      ["--size", "big", "--harness", "claude"],
+      ["--provider", "claude", "--account", "Work Max"],
+    ]) {
+      const { posts, asked, said, ctx } = await longRun(
+        flags,
+        [issued(), down, answer(503, { error: "unavailable" }), issued({ outcome: "renewed", expiresAtMs: ENDS + 3_600_000 })],
+        [RENEW_EVERY_MS, RETRY - 1, 1, RETRY, RENEW_EVERY_MS - 1, 1],
+      );
+      expect(asked, flags.join(" ")).toEqual([2, 2, 3, 4, 4, 5]);
+      // Every try asks for the held session and account, never for a new draw.
+      for (const post of posts.slice(1)) expect(post).toEqual({ sessionId: posts[0]!.sessionId, provider: "claude", accountSlot: "slot-b" });
+      // One line when the failing stretch starts and one when it ends, not one per try.
+      expect(said).toHaveLength(2);
+      expect(said[0]).toMatch(/could not be renewed yet \(could not reach .*fetch failed\); the next try is in 6 minutes; it ends 2026-12-12T02:00/);
+      expect(said[1]).toMatch(/the hold is renewed again; it ends 2026-12-12T03:00/);
+      expect(JSON.parse(readFileSync(seatStatePath(parseArgs(["seat", "status"]), ctx), "utf8")).expiresAtMs).toBe(ENDS + 3_600_000);
+    }
+  });
+
+  test("a second failing stretch is reported again", async () => {
+    const { said } = await longRun(
+      ["--provider", "claude"],
+      [issued(), down, issued({ outcome: "renewed" }), down, issued({ outcome: "renewed" })],
+      [RENEW_EVERY_MS, RETRY, RENEW_EVERY_MS, RETRY],
+    );
+    expect(said.map((l) => /renewed yet/.test(l))).toEqual([true, false, true, false]);
+  });
+
+  test("a clear refusal ends the renewals and is said once", async () => {
+    for (const [final, why] of [
+      [answer(409, { outcome: "refused", reason: "slot_no_longer_eligible", detail: "walled", provider: "claude" }), /slot_no_longer_eligible: walled/],
+      [answer(401, { error: "unauthorized" }), /\(401\)/],
+      [answer(403, { error: "forbidden" }), /\(403\)/],
+    ] as const) {
+      const { asked, said, calls } = await longRun(["--provider", "claude"], [issued(), final], [RENEW_EVERY_MS, 3 * RENEW_EVERY_MS]);
+      expect(asked).toEqual([2, 2]);
+      expect(said).toHaveLength(1);
+      expect(said[0]).toMatch(/could not be renewed and is not tried again/);
+      expect(said[0]).toMatch(why);
+      expect(said[0]).toMatch(/the command keeps running/);
+      expect(calls.some((c) => c.path.endsWith("credential-release"))).toBe(false);
+    }
+  });
+
+  test("a refusal after some passing failures ends the retries with one more line", async () => {
+    const refused = answer(409, { outcome: "refused", reason: "account_slot_unavailable", provider: "claude" });
+    const { asked, said } = await longRun(["--provider", "claude"], [issued(), down, down, refused], [RENEW_EVERY_MS, RETRY, RETRY, RENEW_EVERY_MS]);
+    expect(asked).toEqual([2, 3, 4, 4]);
+    expect(said).toHaveLength(2);
+    expect(said[1]).toMatch(/is not tried again \(seat exec refused: account_slot_unavailable\)/);
+  });
+
+  test("a retry waits as long as the server asks, up to the normal hour", async () => {
+    const limited = await longRun(
+      ["--provider", "claude"],
+      [issued(), answer(429, { error: "slow down" }, { "retry-after": "1200" }), issued({ outcome: "renewed" })],
+      [RENEW_EVERY_MS, 20 * 60_000, 30_000],
+    );
+    expect(limited.asked).toEqual([2, 2, 3]);
+    expect(limited.said[0]).toMatch(/the next try is in 21 minutes/);
+    const busy = await longRun(
+      ["--provider", "claude"],
+      [issued(), answer(503, {}, { "retry-after": "9999999" }), issued({ outcome: "renewed" })],
+      [RENEW_EVERY_MS, RENEW_EVERY_MS - 1, 1],
+    );
+    expect(busy.asked).toEqual([2, 2, 3]);
+  });
+
+  test("a lapsed hold is taken again only on the same account: another one is given back and the command keeps its login", async () => {
+    const lapsed = issued({ expiresAtMs: NOW - 1 });
+    const other = issued({ accountSlot: "slot-z", holdId: "hold-z", credential: { ...claudeCredential, setupToken: "other-login" } });
+    const { asked, said, calls, ctx } = await longRun(["--provider", "claude"], [lapsed, down, other], [RENEW_EVERY_MS, RETRY, RENEW_EVERY_MS]);
+    expect(asked).toEqual([2, 3, 3]);
+    expect(said).toHaveLength(2);
+    expect(said[1]).toMatch(/is not tried again \(the cloud offered another account\); the command keeps running/);
+    // Only the hold nobody asked for is given back, and the state still names the account in use.
+    expect(calls.filter((c) => c.path.endsWith("credential-release")).map((c) => c.body)).toEqual([{ accountSlot: "slot-z", holdId: "hold-z" }]);
+    expect(JSON.parse(readFileSync(seatStatePath(parseArgs(["seat", "status"]), ctx), "utf8"))).toMatchObject({ accountSlot: "slot-b", holdId: "hold-1" });
+    expect(printed(ctx)).not.toContain("other-login");
+    // The same account, held anew after the lapse, goes on as before.
+    const same = await longRun(["--provider", "claude"], [lapsed, down, issued({ holdId: "hold-2" })], [RENEW_EVERY_MS, RETRY, RENEW_EVERY_MS]);
+    expect(same.asked).toEqual([2, 3, 4]);
+    expect(same.said[1]).toMatch(/renewed again/);
+  });
+
+  test("a renewal still in flight when the command exits changes nothing after it, whichever way it ends", async () => {
+    for (const end of [down, issued({ outcome: "renewed" })]) {
+      const { ctx, calls } = seatCtx({ "GET /api/v1/coding-accounts": accounts });
+      const route = ctx.fetch;
+      let asked = 0;
+      let finish = () => {};
+      ctx.fetch = async (input, init) => {
+        if (!String(input).endsWith(CHECKOUT)) return route(input, init);
+        if (++asked === 1) return issued()();
+        await new Promise<void>((go) => (finish = go));
+        return end();
+      };
+      vi.useFakeTimers();
+      try {
+        seatChild.run = async () => {
+          await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS);
+          return 0;
+        };
+        expect(await run(ctx, "exec", ["--provider", "claude"], ["claude"])).toBe(0);
+        expect(asked).toBe(2);
+        const before = ctx.err.length;
+        finish();
+        await vi.advanceTimersByTimeAsync(3 * RENEW_EVERY_MS);
+        expect(asked).toBe(2);
+        expect(ctx.err.length).toBe(before);
+        expect(calls.some((c) => c.path.endsWith("credential-release"))).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  test("a renewal never follows the state to another account under the same session: it asks for nothing and releases only its own hold", async () => {
+    // The command checks out another account with the session id exec gave it, into the same state.
+    for (const moved of [
+      { accountSlot: "slot-d", holdId: "hold-d" },
+      { provider: "openai", accountSlot: "slot-c", holdId: "hold-d" },
+    ]) {
+      const { ctx, calls } = seatCtx({
+        [`POST ${CHECKOUT}`]: (call) => {
+          const slot = (call.body as { accountSlot?: string }).accountSlot ?? "slot-c";
+          return issued({
+            provider: "codex", credentialProvider: "codex", accountSlot: slot, holdId: slot === "slot-c" ? "hold-c" : "hold-d",
+            credential: { provider: "codex", authKind: "codex_auth_json", authJson: JSON.stringify({ login: slot }) },
+          })();
+        },
+        "POST /api/v1/agent/credential-release": () => Response.json({ outcome: "released", accountSlot: "slot-c", holdId: "hold-c" }),
+        "GET /api/v1/coding-accounts": accounts,
+      });
+      const home = join(ctx.home, "codex-home");
+      const state = seatStatePath(parseArgs(["seat", "status"]), ctx);
+      let login = "";
+      vi.useFakeTimers();
+      try {
+        seatChild.run = async (_command, _argv, env) => {
+          seedState(ctx, { sessionId: env.CATALYST_SEAT_SESSION!, provider: "codex", label: "Second", ...moved });
+          await vi.advanceTimersByTimeAsync(3 * RENEW_EVERY_MS);
+          login = readFileSync(join(home, "auth.json"), "utf8");
+          return 0;
+        };
+        expect(await run(ctx, "exec", ["--provider", "codex", "--codex-home", home, "--release"], ["codex"])).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(login).toBe('{"login":"slot-c"}');
+      expect(calls.filter((c) => c.path === CHECKOUT)).toHaveLength(1);
+      expect(calls.filter((c) => c.path.endsWith("credential-release")).map((c) => c.body)).toEqual([{ accountSlot: "slot-c", holdId: "hold-c" }]);
+      // The other checkout's record is left as it is.
+      expect(JSON.parse(readFileSync(state, "utf8"))).toMatchObject(moved);
+      expect(ctx.err.filter((l) => /is not tried again \(this state now holds another account\)/.test(l))).toHaveLength(1);
+    }
+  });
+
+  test("--release waits for a renewal in flight and gives back the hold it returned", async () => {
+    for (const [end, hold] of [[issued({ holdId: "hold-2" }), "hold-2"], [down, "hold-1"]] as const) {
+      const { ctx, calls } = seatCtx({
+        "GET /api/v1/coding-accounts": accounts,
+        "POST /api/v1/agent/credential-release": (call) => Response.json({ outcome: "released", ...(call.body as object) }),
+      });
+      const route = ctx.fetch;
+      let asked = 0;
+      let finish = () => {};
+      ctx.fetch = async (input, init) => {
+        if (!String(input).endsWith(CHECKOUT)) return route(input, init);
+        if (++asked === 1) return issued()();
+        await new Promise<void>((go) => (finish = go));
+        return end();
+      };
+      vi.useFakeTimers();
+      try {
+        seatChild.run = async () => {
+          await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS);
+          return 5;
+        };
+        const done = run(ctx, "exec", ["--provider", "claude", "--release"], ["claude"]);
+        await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS + 1000);
+        const releases = () => calls.filter((c) => c.path.endsWith("credential-release")).map((c) => c.body);
+        expect(asked).toBe(2);
+        expect(releases()).toEqual([]);
+        finish();
+        expect(await done).toBe(5);
+        expect(releases()).toEqual([{ accountSlot: "slot-b", holdId: hold }]);
+        expect(existsSync(seatStatePath(parseArgs(["seat", "status"]), ctx))).toBe(false);
+        expect(printed(ctx)).not.toMatch(/could not be renewed/);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  test("two seats on one saved login: the one whose refresh loses the race goes on renewing", async () => {
+    const { ctx, calls } = seatCtx({ [`POST ${CHECKOUT}`]: issued(), "GET /api/v1/coding-accounts": accounts });
+    let now = NOW;
+    ctx.now = () => new Date(now);
+    const login = (n: number) => ({
+      baseUrl: "https://cloud.example.test", account: "acct", slug: "acct", name: "Acct", permissions: null, principal: "user",
+      joinedAt: new Date(NOW).toISOString(), lastSkillBundleVersion: null,
+      auth: { kind: "oauth", accessToken: `at-${n}`, refreshToken: `rt-${n}`, sessionId: "login-1", expiresAt: new Date(now + 5 * 60_000).toISOString() },
+    }) as unknown as CustomerConfig;
+    writeConfig(ctx.home, login(1));
+    const route = ctx.fetch;
+    let refused = 0;
+    let seat = 1;
+    ctx.fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/cli"))
+        return Response.json({ clientId: "c", issuer: "i", deviceAuthorizationUrl: "https://login.test/d", tokenUrl: "https://login.test/t", jwksUrl: "https://login.test/j" });
+      if (url === "https://login.test/t") {
+        // Each refresh token works once, and the other seat always used this one a moment before.
+        refused++;
+        setTimeout(() => writeConfig(ctx.home, login(++seat)), 300);
+        return Response.json({ error: "invalid_grant" }, { status: 400 });
+      }
+      return route(input, init);
+    };
+    vi.useFakeTimers();
+    try {
+      seatChild.run = async () => {
+        for (let hour = 0; hour < 3; hour++) {
+          now += RENEW_EVERY_MS;
+          await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS);
+          await vi.advanceTimersByTimeAsync(5_000);
+        }
+        return 0;
+      };
+      expect(await cmdSeat(parseArgs(["seat", "exec", "--provider", "claude", "--", "claude"]), ctx)).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      resetDiscoveryCache();
+    }
+    expect(refused).toBe(3);
+    expect(calls.filter((c) => c.path === CHECKOUT)).toHaveLength(4);
+    expect(ctx.err.slice(1)).toEqual([]);
+  });
+
+  test("a hold on another account that cannot be given back is named", async () => {
+    const { ctx } = seatCtx({ "GET /api/v1/coding-accounts": accounts, "POST /api/v1/agent/credential-release": answer(503, {}) });
+    const route = ctx.fetch;
+    let asked = 0;
+    ctx.fetch = async (input, init) =>
+      !String(input).endsWith(CHECKOUT) ? route(input, init) : ++asked === 1 ? issued()() : issued({ accountSlot: "slot-z", holdId: "hold-z" })();
+    vi.useFakeTimers();
+    try {
+      seatChild.run = async () => {
+        await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS);
+        return 0;
+      };
+      expect(await run(ctx, "exec", ["--provider", "claude"], ["claude"])).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(printed(ctx)).toMatch(/the cloud offered another account, and its hold hold-z could not be given back; it lapses 2026-12-12T02:00/);
+  });
+
+  test("only an unreached cloud, a cut-off answer, a 429 and a 5xx can pass by themselves", () => {
+    const http = (status: number) => new CliError("x", "http", 2, status);
+    expect([new MeError("x", "network"), new MeError("x", "shape"), new CliError("x", "network"), new CliError("x", "shape"), http(429), http(500), http(503)].map(canPass)).toEqual(Array(7).fill(true));
+    expect(
+      [http(400), http(401), http(403), http(404), http(499), new CliError("x", "session-expired"), new CliError("x", "seat-state-moved"), new MeError("x", "http", 500), new Error("x"), "x"].map(canPass),
+    ).toEqual(Array(10).fill(false));
+    expect(retryDelay(http(500), 0)).toBe(RENEW_RETRY_MS);
+    expect(retryDelay(http(500), 1)).toBe(RENEW_RETRY_MS + RENEW_RETRY_SPREAD_MS);
+    const after = (value: string) => retryAfterMs(new Headers({ "retry-after": value }), NOW);
+    expect([after("30"), after(new Date(NOW + 90_000).toUTCString()), after(new Date(NOW - 90_000).toUTCString()), after("soon")]).toEqual([30_000, 90_000, 0, undefined]);
+    expect(retryAfterMs(new Headers())).toBeUndefined();
+  });
+
+  test("--release gives the hold back even when the Codex login file cannot be removed, and says so", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({
+        provider: "codex", credentialProvider: "codex", accountSlot: "slot-c",
+        credential: { provider: "codex", authKind: "codex_auth_json", authJson: '{"tokens":"codex-secret"}' },
+      }),
+      "POST /api/v1/agent/credential-release": () => Response.json({ outcome: "released", accountSlot: "slot-c", holdId: "hold-1" }),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const home = join(ctx.home, "codex-home");
+    const auth = join(home, "auth.json");
+    seatChild.run = async () => {
+      // A directory in the file's place makes the removal throw.
+      rmSync(auth);
+      mkdirSync(join(auth, "kept"), { recursive: true });
+      return 3;
+    };
+    expect(await run(ctx, "exec", ["--provider", "codex", "--codex-home", home, "--release"], ["codex"])).toBe(3);
+    expect(calls.filter((c) => c.path.endsWith("credential-release")).map((c) => c.body)).toEqual([{ accountSlot: "slot-c", holdId: "hold-1" }]);
+    expect(printed(ctx)).toMatch(/could not remove .*auth\.json \(\w+\); it holds a login/);
+    expect(printed(ctx)).not.toContain("codex-secret");
+  });
+
+  test("a command ended by a signal exits with the shell's code for it", async () => {
+    for (const [signal, code] of [["SEGV", 139], ["KILL", 137], ["TERM", 143], ["ABRT", 134]] as const)
+      expect(await seatChild.run("/bin/sh", ["-c", `kill -${signal} $$`], {}), signal).toBe(code);
   });
 
   test("a renewal after the session left the state takes no fresh hold", async () => {

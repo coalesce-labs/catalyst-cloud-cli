@@ -13,10 +13,11 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { constants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { flagBool, flagString, type ParsedArgs } from "./args.js";
 import type { Ctx } from "./config.js";
-import { CliError, UsageError } from "./errors.js";
+import { CliError, MeError, UsageError } from "./errors.js";
 import {
   api,
   askBody,
@@ -61,6 +62,10 @@ export const LOGIN_VARS = [
 export const RENEW_EVERY_MS = 60 * 60_000;
 const RENEW_MARGIN_MS = 5 * 60_000;
 const RENEW_FLOOR_MS = 60_000;
+/** How long exec waits after a renewal that failed for a reason that can pass, plus a random part of
+ *  the spread, so seats started together do not ask together. */
+export const RENEW_RETRY_MS = 5 * 60_000;
+export const RENEW_RETRY_SPREAD_MS = 60_000;
 
 type Credential =
   | { authKind: "claude_setup_token"; setupToken: string }
@@ -87,14 +92,10 @@ export const seatChild = {
       });
       child.on("exit", (code, signal) => {
         off();
-        done(code ?? (signal ? 128 + (signalNumber(signal) ?? 0) : 1));
+        done(code ?? (signal ? 128 + (constants.signals[signal] ?? 0) : 1));
       });
     }),
 };
-
-function signalNumber(signal: NodeJS.Signals): number | undefined {
-  return ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[signal];
-}
 
 /** Write `content` at `path`, mode 600 from its first byte, replacing the old file in one rename. */
 export function writePrivateFile(path: string, content: string): void {
@@ -146,6 +147,22 @@ export function nextRenewDelay(credential: Credential | undefined, nowMs: number
   return Math.max(RENEW_FLOOR_MS, Math.min(RENEW_EVERY_MS, access - nowMs - RENEW_MARGIN_MS));
 }
 
+/** Whether a failed renewal can pass by itself: the cloud or the login service was not reached, did
+ *  not finish its answer, or answered 429 or 5xx. Everything else, a refusal above all, is final. */
+export function canPass(err: unknown): boolean {
+  if (err instanceof MeError) return err.kind !== "http";
+  if (!(err instanceof CliError)) return false;
+  if (err.status !== undefined) return err.status === 429 || err.status >= 500;
+  return err.code === "network" || err.code === "shape";
+}
+
+/** The delay before a failed renewal is tried again: what the server asked for when that is longer,
+ *  never more than the hour after which exec would ask anyway. */
+export function retryDelay(err: unknown, random = Math.random()): number {
+  const asked = err instanceof CliError ? (err.retryAfterMs ?? 0) : 0;
+  return Math.min(RENEW_EVERY_MS, Math.max(RENEW_RETRY_MS, asked) + random * RENEW_RETRY_SPREAD_MS);
+}
+
 interface Obtained {
   /** True when this call took a new hold rather than renewing one the state already held. */
   fresh: boolean;
@@ -166,20 +183,25 @@ async function obtain(
   verb: string,
   args: ParsedArgs,
   ctx: Ctx,
-  /** `renewHeld`: renew only this session, the one this exec holds, by the state alone. */
-  opts: { renewHeld?: string } = {},
+  /** `renewHeld`: renew only this session on this account, the ones the running command has. */
+  opts: { renewHeld?: { sessionId: string; provider: string; accountSlot: string } } = {},
 ): Promise<Obtained | number> {
   const { path, held: state } = seatStateFor(args, ctx);
   const flagged = sessionIdFlag(args);
   const client = api(args, ctx);
   let same = state !== null && (flagged === undefined || flagged === state.sessionId);
-  // The in-process renewal renews the session it just wrote, by its state alone: the checkout
-  // flags that drew it are never compared again.
-  if (opts.renewHeld !== undefined && (!same || state?.sessionId !== opts.renewHeld))
-    throw new CliError("seat exec: the held session left this state", "seat-state-moved");
+  // The in-process renewal renews what the command started on: the checkout flags that drew it are
+  // never compared again. The state can hold something else by now, another account under the same
+  // session included, and that belongs to whoever checked it out: nothing is asked for it here.
+  const own = opts.renewHeld;
+  if (own !== undefined) {
+    if (!same || state?.sessionId !== own.sessionId) throw new CliError("the held session left this state", "seat-state-moved");
+    if (state.provider !== own.provider || state.accountSlot !== own.accountSlot)
+      throw new CliError("this state now holds another account", "seat-state-moved");
+  }
   // A checkout flag that disagrees with the held session is never dropped silently: a live hold is
   // refused by name, and a lapsed one is replaced by a fresh checkout that honours the flags.
-  if (opts.renewHeld === undefined && same && state !== null && heldSessionDisagrees(args, state)) {
+  if (own === undefined && same && state !== null && heldSessionDisagrees(args, state)) {
     if (live(state, ctx))
       throw new UsageError(
         `this state holds ${name(state.label, state.accountSlot)} (${state.provider}) for session ${state.sessionId}; ` +
@@ -214,6 +236,16 @@ async function obtain(
   const issued = res.body as Held;
   if (issued.credential === undefined)
     throw new CliError(`seat ${verb}: the cloud returned a hold with no credential`, "seat-no-credential");
+  // The running command keeps the login it started with, so a renewal that answers with another
+  // account is given back and changes nothing here.
+  if (own !== undefined && issued.accountSlot !== own.accountSlot) {
+    const back = await releaseQuietly({ fresh: true, client, path, sessionId, provider: issued.provider, held: issued, label: null }, quiet(ctx));
+    throw new CliError(
+      "the cloud offered another account" +
+        (back ? "" : `, and its hold ${issued.holdId} could not be given back; it lapses ${when(issued.expiresAtMs, ctx)}`),
+      "seat-account-changed",
+    );
+  }
   const label = await labelForSlot(client, issued.accountSlot);
   const got: Obtained = { fresh: !same, client, path, sessionId, provider: issued.provider, held: issued, label };
   try {
@@ -287,34 +319,51 @@ export async function execWithCredential(args: ParsedArgs, ctx: Ctx, command: st
   Object.assign(env, delivered.env, { CATALYST_SEAT_SESSION: got.sessionId });
 
   // Renew while the command runs, so a long session keeps its hold and a Codex home keeps a live
-  // access token. A failed renewal is reported once; the command keeps the credential it has.
+  // access token. A failure that can pass is tried again until it does; a final one ends the
+  // renewals. The command keeps the credential it has either way. The terminal may be showing the
+  // command's own screen, so only the start and the end of a failing stretch are reported.
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let warned = false;
+  let retrying = false;
   let stopped = false;
-  const schedule = (credential: Credential | undefined) => {
-    timer = setTimeout(() => void renewNow(), nextRenewDelay(credential, ctx.now().getTime()));
+  let inFlight: Promise<void> | undefined;
+  const schedule = (delayMs: number) => {
+    timer = setTimeout(() => void (inFlight = renewNow()), delayMs);
     timer.unref?.();
   };
   const renewNow = async () => {
+    const said: string[] = [];
     try {
-      const again = await obtain("exec", args, quiet(ctx), { renewHeld: got.sessionId });
-      // The command exited while this renewal was in flight: change nothing after it.
+      const again = await obtain("exec", args, quiet(ctx, said), {
+        renewHeld: { sessionId: got.sessionId, provider: got.provider, accountSlot: got.held.accountSlot },
+      });
+      // Recorded even after the command exited, so --release gives back the hold that is live now.
+      if (typeof again !== "number") got.held = again.held;
+      // The command exited while this renewal was in flight: change nothing else after it.
       if (stopped) return;
-      if (typeof again === "number") throw new Error("refused");
-      got.held = again.held;
+      if (typeof again === "number") throw new CliError(said.at(-1) ?? "refused", "seat-renew-refused");
       const next = credentialEnv(again.held.credential!, codexHome);
       if (next.authJson !== undefined) writeCodexHome(codexHome!, next.authJson);
-      schedule(again.held.credential);
-    } catch {
+      if (retrying) ctx.stderr(`seat exec: the hold is renewed again; it ends ${when(got.held.expiresAtMs, ctx)}`);
+      retrying = false;
+      schedule(nextRenewDelay(again.held.credential, ctx.now().getTime()));
+    } catch (err) {
       if (stopped) return;
-      if (!warned)
-        ctx.stderr(
-          `seat exec: the hold could not be renewed; it ends ${when(got.held.expiresAtMs, ctx)} unless catalyst seat renew succeeds`,
-        );
-      warned = true;
+      const why = err instanceof Error ? err.message : String(err);
+      const ends = when(got.held.expiresAtMs, ctx);
+      if (canPass(err)) {
+        const delay = retryDelay(err);
+        if (!retrying)
+          ctx.stderr(`seat exec: the hold could not be renewed yet (${why}); the next try is in ${Math.round(delay / 60_000)} minutes; it ends ${ends}`);
+        retrying = true;
+        schedule(delay);
+        return;
+      }
+      ctx.stderr(
+        `seat exec: the hold could not be renewed and is not tried again (${why}); the command keeps running, and the hold ends ${ends} unless catalyst seat renew succeeds`,
+      );
     }
   };
-  schedule(got.held.credential);
+  schedule(nextRenewDelay(got.held.credential, ctx.now().getTime()));
   try {
     return await seatChild.run(cmd, argv, env);
   } finally {
@@ -323,7 +372,15 @@ export async function execWithCredential(args: ParsedArgs, ctx: Ctx, command: st
     // --release gives the hold back however the command ended, a command that could not start
     // included. The brokered access token goes with the hold: nothing stays readable at rest.
     if (flagBool(args, "release")) {
-      if (delivered.authJson !== undefined) rmSync(join(codexHome!, "auth.json"), { force: true });
+      const authPath = delivered.authJson === undefined ? undefined : join(codexHome!, "auth.json");
+      try {
+        if (authPath !== undefined) rmSync(authPath, { force: true });
+      } catch (err) {
+        // The hold is still given back; the file is the person's to remove.
+        ctx.stderr(`seat exec: could not remove ${authPath} (${(err as NodeJS.ErrnoException).code ?? "error"}); it holds a login, so remove it yourself`);
+      }
+      // A renewal in flight may still be granted a hold; its requests end by their own timeouts.
+      await inFlight;
       await releaseQuietly(got, ctx);
     }
   }
@@ -383,8 +440,9 @@ export async function credentialFile(args: ParsedArgs, ctx: Ctx): Promise<number
   return 0;
 }
 
-function quiet(ctx: Ctx): Ctx {
-  return { ...ctx, stdout: () => {}, stderr: () => {} };
+/** The same context with nothing printed; what it would have said on stderr is kept in `said`. */
+function quiet(ctx: Ctx, said: string[] = []): Ctx {
+  return { ...ctx, stdout: () => {}, stderr: (line) => void said.push(line) };
 }
 
 /** Forget the session only if the state still records the hold just released: a newer hold saved to
@@ -401,7 +459,8 @@ function forgetIfStillHeld(got: Obtained): void {
   }
 }
 
-async function releaseQuietly(got: Obtained, ctx: Ctx): Promise<void> {
+/** Give a hold back, reporting a failure instead of throwing. True when the cloud says it is released. */
+async function releaseQuietly(got: Obtained, ctx: Ctx): Promise<boolean> {
   try {
     const res = await got.client.postJson<{ outcome: string }>(
       "/api/v1/agent/credential-release",
@@ -411,10 +470,11 @@ async function releaseQuietly(got: Obtained, ctx: Ctx): Promise<void> {
     if (res.body.outcome === "released" || res.body.outcome === "already-released") {
       forgetIfStillHeld(got);
       ctx.stderr(`seat: released ${name(got.label, got.held.accountSlot)}: hold ${got.held.holdId}`);
-      return;
+      return true;
     }
   } catch {
     // reported below
   }
   ctx.stderr(`seat: could not release hold ${got.held.holdId}; it lapses ${when(got.held.expiresAtMs, ctx)}`);
+  return false;
 }

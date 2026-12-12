@@ -366,11 +366,102 @@ describe("seat preview", () => {
 
   test("reads the explain route with the checkout's ask and names the account it would hold", async () => {
     const { ctx, calls } = seatCtx({ "GET /api/v1/coding-accounts/explain": explain(), "GET /api/v1/coding-accounts": accounts });
-    expect(await run(ctx, ["preview", "--size", "big", "--harness", "claude,codex"])).toBe(0);
+    expect(await run(ctx, ["preview", "--provider", "claude"])).toBe(0);
     const q = calls.find((c) => c.path === "/api/v1/coding-accounts/explain")!.query;
-    expect(Object.fromEntries(q)).toEqual({ size: "big", harnesses: "claude,codex" });
+    expect(Object.fromEntries(q)).toEqual({ provider: "claude" });
     expect(ctx.out).toEqual(["would issue claude account claude-1 (slot-a): chance 40%, used 5h 12%, 7d 30%"]);
     expect(calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  // The shape of the cloud's own answer to `?size=big&harnesses=claude&sessionId=...`, read from a
+  // live Catalyst Cloud on 2026-12-12. The ids, labels and numbers are made up.
+  const sized = (over: Record<string, unknown> = {}, draw: Record<string, unknown> = {}) => () =>
+    Response.json({
+      provider: null,
+      wouldIssue: true,
+      outcome: "issue",
+      principal: { kind: "user", id: "u1", role: "member" },
+      writeBudget: { state: "available", spent: 1, limit: 100, day: "2026-12-12" },
+      draw: {
+        stage: "implement",
+        size: "big",
+        explorationShare: 0.1,
+        measuredInputsMode: "enforce",
+        summary: ["a sentence about the draw"],
+        providers: [
+          { provider: "claude", model: "model-a", effort: "high", modelSource: "size-catalog", accounts: 2, probability: 0.7 },
+          { provider: "glm", model: "model-b", effort: "high", modelSource: "size-catalog", accounts: 1, probability: 0.3 },
+        ],
+        candidates: [
+          candidate("claude", "slot-a", 0.2, 61.4, 1),
+          candidate("glm", "slot-g", 0.3, null, 0),
+          candidate("claude", "slot-b", 0.5, 12.2, 2),
+        ],
+        excluded: [{ provider: "anthropic", reason: "no_model_of_size" }],
+        excludedWhy: ["a sentence about an exclusion"],
+        ...draw,
+      },
+      observedAtMs: NOW,
+      ...over,
+    });
+  const candidate = (provider: string, accountSlot: string, probability: number, projectedSevenDayPercent: number | null, liveHolds: number) => ({
+    provider, accountSlot, probability, explorationPart: 0.05, weightedPart: probability - 0.05, weight: 1, weightShare: probability,
+    daysLeft: 3, projectedSevenDayPercent, liveHolds, why: "a sentence about the weight",
+  });
+  const none = sized({ wouldIssue: false, outcome: "refuse", refusedReason: "no_eligible_account_slot" }, { providers: [], candidates: [] });
+
+  test("a sized ask sends a session id and lists the draw's accounts, likeliest first, naming no single pick", async () => {
+    const { ctx, calls } = seatCtx({ "GET /api/v1/coding-accounts/explain": sized(), "GET /api/v1/coding-accounts": accounts });
+    expect(await run(ctx, ["preview", "--size", "big", "--harness", "claude,codex"])).toBe(0);
+    const { sessionId, ...q } = Object.fromEntries(calls.find((c) => c.path.endsWith("/explain"))!.query);
+    expect(q).toEqual({ size: "big", harnesses: "claude,codex" });
+    expect(sessionId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(ctx.out).toEqual([
+      "would issue one of 3 accounts, drawn by chance:",
+      "  claude account claude-2 (slot-b): chance 50%, projected 7d 12%, 2 live holds",
+      "  glm account slot-g: chance 30%, 0 live holds",
+      "  claude account claude-1 (slot-a): chance 20%, projected 7d 61%, 1 live hold",
+    ]);
+    expect(calls.some((c) => c.method === "POST")).toBe(false);
+    const named = seatCtx({ "GET /api/v1/coding-accounts/explain": sized(), "GET /api/v1/coding-accounts": accounts });
+    expect(await run(named.ctx, ["preview", "--stage", "implement", "--harness", "claude", "--session-id", "mine"])).toBe(0);
+    expect(named.calls[0]!.query.get("sessionId")).toBe("mine");
+  });
+
+  test("a sized ask in JSON carries the labelled candidates and no single account", async () => {
+    const { ctx } = seatCtx({ "GET /api/v1/coding-accounts/explain": sized(), "GET /api/v1/coding-accounts": accounts });
+    expect(await cmdSeat(parseArgs(["seat", "preview", "--size", "big", "--harness", "claude", "--key-env", "SEAT_KEY", "--json"]), ctx)).toBe(0);
+    expect(JSON.parse(ctx.out[0]!)).toMatchObject({
+      outcome: "issue",
+      wouldIssue: true,
+      provider: null,
+      candidate: null,
+      accountSlot: null,
+      label: null,
+      candidates: [
+        { provider: "claude", accountSlot: "slot-b", label: "claude-2", probability: 0.5, projectedSevenDayPercent: 12.2, liveHolds: 2 },
+        { provider: "glm", accountSlot: "slot-g", label: null, probability: 0.3, projectedSevenDayPercent: null, liveHolds: 0 },
+        { provider: "claude", accountSlot: "slot-a", label: "claude-1", probability: 0.2, projectedSevenDayPercent: 61.4, liveHolds: 1 },
+      ],
+    });
+  });
+
+  test("a sized ask no account can take is refused with the cloud's reason", async () => {
+    const { ctx } = seatCtx({ "GET /api/v1/coding-accounts/explain": none, "GET /api/v1/coding-accounts": accounts });
+    expect(await run(ctx, ["preview", "--size", "med", "--harness", "opencode"])).toBe(2);
+    expect(ctx.out).toEqual(["would refuse: no_eligible_account_slot"]);
+    // A refusal for another reason still has candidates in its draw; none of them is offered.
+    const spent = seatCtx({
+      "GET /api/v1/coding-accounts/explain": sized({ wouldIssue: false, outcome: "refuse", refusedReason: "write_budget_exhausted" }),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    expect(await run(spent.ctx, ["preview", "--size", "big", "--harness", "claude"])).toBe(2);
+    expect(spent.ctx.out).toEqual(["would refuse: write_budget_exhausted"]);
+  });
+
+  test("a sized answer with no draw asks for a newer cloud instead of failing on a missing field", async () => {
+    const { ctx } = seatCtx({ "GET /api/v1/coding-accounts/explain": explain(), "GET /api/v1/coding-accounts": accounts });
+    await expect(run(ctx, ["preview", "--size", "big", "--harness", "claude"])).rejects.toThrow(/needs a newer Catalyst Cloud/);
   });
 
   test("follows checkout's session rule: only an explicit session is sent, and another live hold is refused", async () => {

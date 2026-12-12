@@ -216,10 +216,19 @@ export class ApiClient {
         budget ? "budget" : "rate-limited",
         2,
         429,
+        retryAfterMs(res.headers),
       );
     }
-    throw new CliError(`${what} failed (${res.status})${reason ? `: ${reason}` : ""}`, "http", 2, res.status);
+    throw new CliError(`${what} failed (${res.status})${reason ? `: ${reason}` : ""}`, "http", 2, res.status, retryAfterMs(res.headers));
   }
+}
+
+/** The wait a `retry-after` header asks for, as seconds or as an HTTP date; undefined without one. */
+export function retryAfterMs(headers: Headers, nowMs = Date.now()): number | undefined {
+  const value = headers.get("retry-after")?.trim();
+  if (!value) return undefined;
+  const ms = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - nowMs;
+  return Number.isFinite(ms) ? Math.max(0, ms) : undefined;
 }
 
 /** Build the authenticated client for a config: the bearer resolves through {@link bearerFor}, so a
