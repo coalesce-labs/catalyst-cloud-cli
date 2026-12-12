@@ -9,6 +9,8 @@ export class CliError extends Error {
     readonly exitCode: number = 2,
     /** The HTTP status that produced it, when one did. */
     readonly status?: number,
+    /** How long the server asked the caller to wait (its `retry-after` header), when it said so. */
+    readonly retryAfterMs?: number,
   ) {
     super(message);
   }

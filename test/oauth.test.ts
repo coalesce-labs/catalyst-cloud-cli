@@ -381,6 +381,44 @@ describe("bearerFor — the silent refresh", () => {
     expect(loadConfig(home)?.auth?.refreshToken ?? "rt-old").toBe("rt-old");
   });
 
+  it("uses the login another process refreshed first, instead of calling it expired", async () => {
+    server.oauth.refreshInvalidGrant = true;
+    const expired = { expiresAt: new Date(FIXED_NOW.getTime() - 1000).toISOString() };
+    const rotated = oauthConfig({ accessToken: "at-other", refreshToken: "rt-other" });
+    // Already saved when ours is refused.
+    writeConfig(home, rotated);
+    const cfg = oauthConfig(expired);
+    const first = fakeSleep();
+    expect(await bearerFor(ctx, cfg, { sleep: first.sleep })).toBe("at-other");
+    expect(first.delays).toEqual([]);
+    expect(cfg.auth?.refreshToken).toBe("rt-other");
+    // Saved a moment after ours is refused.
+    writeConfig(home, oauthConfig(expired));
+    const late = fakeSleep();
+    const sleep = async (ms: number) => {
+      await late.sleep(ms);
+      if (late.delays.length === 2) writeConfig(home, rotated);
+    };
+    expect(await bearerFor(ctx, oauthConfig(expired), { sleep })).toBe("at-other");
+    expect(late.delays).toEqual([500, 1500]);
+    expect(server.oauth.refreshCount).toBe(2);
+  });
+
+  it("a refused refresh is still an expired login when the saved one is the same, another session's, or also expired", async () => {
+    server.oauth.refreshInvalidGrant = true;
+    const expired = { expiresAt: new Date(FIXED_NOW.getTime() - 1000).toISOString() };
+    for (const saved of [
+      oauthConfig(expired),
+      oauthConfig({ accessToken: "at-other", refreshToken: "rt-other", sessionId: "another_login" }),
+      oauthConfig({ ...expired, accessToken: "at-other", refreshToken: "rt-other" }),
+    ]) {
+      writeConfig(home, saved);
+      const err = await bearerFor(ctx, oauthConfig(expired), { sleep: fakeSleep().sleep }).catch((e: unknown) => e);
+      expect((err as CliError).code).toBe("session-expired");
+      expect(loadConfig(home)?.auth).toEqual(saved.auth);
+    }
+  });
+
   it("tolerates a grace-window replay: a refresh that echoes the SAME pair is a success, not an error", async () => {
     server.oauth.refreshEchoesToken = true;
     const cfg = oauthConfig({ expiresAt: new Date(FIXED_NOW.getTime() + 30_000).toISOString() });
@@ -401,6 +439,20 @@ describe("bearerFor — the silent refresh", () => {
     const token = await bearerFor(ctx, cfg, { sleep });
     expect(server.oauth.refreshCount).toBe(3); // two 503s then success
     expect(server.oauth.issuedAccessTokens.has(token)).toBe(true);
+  });
+
+  it("carries the status of a login service that stayed down, so a long command knows it can pass", async () => {
+    server.oauth.refreshFailStatus = 503;
+    server.oauth.refreshFailTimes = 99;
+    const cfg = oauthConfig({ expiresAt: new Date(FIXED_NOW.getTime() + 30_000).toISOString() });
+    const { sleep } = fakeSleep();
+    const err = (await bearerFor(ctx, cfg, { sleep }).catch((e: unknown) => e)) as CliError;
+    expect([err.code, err.status, err.exitCode]).toEqual(["session-refresh-failed", 503, 2]);
+    const discovery = async (status: number) =>
+      (await fetchDiscovery({ ...ctx, fetch: async () => new Response("", { status }) }, server.url, { cache: false }).catch((e: unknown) => e)) as CliError;
+    expect((await discovery(502)).status).toBe(502);
+    // A 404 here means no login service, never the caller's own route missing.
+    expect((await discovery(404)).status).toBeUndefined();
   });
 });
 
