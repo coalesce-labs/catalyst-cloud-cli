@@ -81,6 +81,26 @@ interface Explain {
   [key: string]: unknown;
 }
 
+/** The same route's answer to a sized ask (no provider): a weighted draw over every runnable
+ *  provider's accounts. It names each candidate's chance and picks none. */
+interface ExplainDraw {
+  provider: null;
+  outcome: "issue" | "refuse";
+  refusedReason?: string;
+  draw?: {
+    size?: string | null;
+    stage?: string;
+    candidates: {
+      provider: string;
+      accountSlot: string;
+      probability: number;
+      projectedSevenDayPercent?: number | null;
+      liveHolds?: number;
+    }[];
+  };
+  [key: string]: unknown;
+}
+
 interface StatusHold {
   sessionId: string;
   holdId: string;
@@ -418,12 +438,20 @@ async function slotForLabel(client: ApiClient, ctx: Ctx, provider: string, label
 
 /** The label for a slot, for the line a person reads. Best effort: a failed read prints the slot. */
 export async function labelForSlot(client: ApiClient, slot: string): Promise<string | null> {
+  return (await labelsBySlot(client)).get(slot) ?? null;
+}
+
+/** Every labelled account's label by slot; empty when the list cannot be read. */
+async function labelsBySlot(client: ApiClient): Promise<Map<string, string>> {
+  const labels = new Map<string, string>();
   try {
-    const found = (await codingAccounts(client))?.find((a) => a.accountSlot === slot);
-    return typeof found?.label === "string" && found.label.trim() !== "" ? found.label.trim() : null;
+    for (const a of (await codingAccounts(client)) ?? [])
+      if (typeof a.accountSlot === "string" && typeof a.label === "string" && a.label.trim() !== "")
+        labels.set(a.accountSlot, a.label.trim());
   } catch {
-    return null;
+    return new Map();
   }
+  return labels;
 }
 
 export function when(ms: number, ctx: Ctx): string {
@@ -535,6 +563,38 @@ async function checkout(args: ParsedArgs, ctx: Ctx): Promise<number> {
   return issue("checkout", args, ctx, client, path, flagged ?? randomUUID(), body);
 }
 
+/** A sized preview: the accounts a checkout would draw from, likeliest first. The draw is by chance,
+ *  so no single account is named as the one a checkout would get. */
+async function previewDraw(args: ParsedArgs, ctx: Ctx, client: ApiClient, e: ExplainDraw): Promise<number> {
+  if (!Array.isArray(e.draw?.candidates)) throw needsNewerCloud("seat preview", { baseUrl: baseUrl(args, ctx) });
+  const refused = e.outcome === "refuse";
+  const labels = e.draw.candidates.length === 0 ? new Map<string, string>() : await labelsBySlot(client);
+  const candidates = e.draw.candidates
+    .map((c) => ({
+      provider: c.provider,
+      accountSlot: c.accountSlot,
+      label: labels.get(c.accountSlot) ?? null,
+      probability: c.probability,
+      projectedSevenDayPercent: c.projectedSevenDayPercent ?? null,
+      liveHolds: c.liveHolds ?? null,
+    }))
+    .sort((a, b) => b.probability - a.probability);
+  if (args.json) ctx.stdout(JSON.stringify({ ...e, wouldIssue: !refused, candidate: null, accountSlot: null, label: null, candidates }));
+  else if (refused) ctx.stdout(`would refuse: ${e.refusedReason ?? "refused"}`);
+  else {
+    ctx.stdout(`would issue one of ${candidates.length} account${candidates.length === 1 ? "" : "s"}, drawn by chance:`);
+    for (const c of candidates) {
+      const facts = [
+        `chance ${Math.round(c.probability * 100)}%`,
+        ...(c.projectedSevenDayPercent === null ? [] : [`projected 7d ${Math.round(c.projectedSevenDayPercent)}%`]),
+        ...(c.liveHolds === null ? [] : [`${c.liveHolds} live hold${c.liveHolds === 1 ? "" : "s"}`]),
+      ];
+      ctx.stdout(`  ${c.provider} account ${name(c.label, c.accountSlot)}: ${facts.join(", ")}`);
+    }
+  }
+  return refused ? 2 : 0;
+}
+
 async function preview(args: ParsedArgs, ctx: Ctx): Promise<number> {
   // The same session rule as checkout: only an explicit --session-id is sent, and a live hold of
   // another session in this state is refused here exactly as checkout would refuse it.
@@ -546,9 +606,12 @@ async function preview(args: ParsedArgs, ctx: Ctx): Promise<number> {
   const query = new URLSearchParams();
   for (const [k, v] of Object.entries(body)) query.set(k, Array.isArray(v) ? v.join(",") : String(v));
   if (sessionId !== undefined) query.set("sessionId", sessionId);
-  const res = await client.getJson<Explain>(`/api/v1/coding-accounts/explain?${query.toString()}`, { accept: [404] });
+  // A sized ask needs a session id. With none named, checkout would use a new one, and so does this.
+  else if (body.provider === undefined) query.set("sessionId", randomUUID());
+  const res = await client.getJson<Explain | ExplainDraw>(`/api/v1/coding-accounts/explain?${query.toString()}`, { accept: [404] });
   if (res.status === 404) throw needsNewerCloud("seat preview", { baseUrl: baseUrl(args, ctx) });
-  const e = res.body;
+  if (body.provider === undefined) return previewDraw(args, ctx, client, res.body as ExplainDraw);
+  const e = res.body as Explain;
   const named = typeof body.accountSlot === "string" ? body.accountSlot : undefined;
   // A cloud older than CTC-12196 ignores accountSlot and explains its own pick; the named slot's
   // eligibility is then read from `considered`, and anything but an eligible entry is a refusal.
