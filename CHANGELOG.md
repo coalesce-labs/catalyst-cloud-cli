@@ -2,12 +2,12 @@
 
 ## 0.16.55
 
-`catalyst seat` borrows one of your workspace's coding accounts for work on this machine, so a coding agent here can run on that account without anyone logging in to it. You can let Catalyst suggest an account, or name the one you want with `--provider <provider>` and `--account <label>`.
+`catalyst seat` borrows one of your workspace's coding accounts for work on this machine, so a coding agent here can run on that account without anyone logging in to it. Name a provider with `--provider <provider>`, and one of its accounts with `--account <label>`, or let Catalyst suggest an account for the work with `--size big|med` or `--stage <stage>` together with `--harness claude,codex,opencode`.
 
 - `catalyst seat preview` says which account a checkout would get, or why it would be refused, and takes nothing.
 - `catalyst seat checkout` holds an account for this machine's session. A hold lasts four hours unless it is renewed, so a forgotten one ends on its own.
-- `catalyst seat status` lists your holds and when each ends, and marks the ones ending within 30 minutes. `catalyst seat renew` extends a hold, and `catalyst seat release` gives it back.
-- `catalyst seat exec -- <command>` holds an account, runs the command with that account's login in its environment only, renews the hold while the command runs, and keeps the hold when the command exits so the next `exec` reuses it. Add `--release` to give it back when the command exits. For a Codex account, pass `--codex-home <directory>`: the login goes into that directory, never into your own Codex folder, and `--release` removes it again.
+- `catalyst seat status` shows this session's hold and when it ends, and marks a hold that ends within 30 minutes. `catalyst seat status --all` lists every hold of yours. `catalyst seat renew` extends a hold, and `catalyst seat release` gives it back.
+- `catalyst seat exec -- <command>` holds an account, runs the command with that account's login in its environment only, renews the hold while the command runs, and keeps the hold when the command exits so the next `exec` reuses it. Add `--release` to give it back when the command exits, or when it cannot start. For a Codex account, pass `--codex-home <directory>`: the login goes into that directory, never into your own Codex folder, and `--release` removes it again.
 - `catalyst seat credential-file --out <path>` writes the login to a file only you can read, for a launcher that reads it from there.
 - A state file of `catalyst seat` that cannot be read is never overwritten, because it may record a live hold. `catalyst seat status --all` and `catalyst seat release --session-id <id>` still work past it.
 
