@@ -16,7 +16,7 @@ import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } fro
 import { dirname, join, resolve } from "node:path";
 import { flagBool, flagString, type ParsedArgs } from "./args.js";
 import type { Ctx } from "./config.js";
-import { CliError, UsageError } from "./errors.js";
+import { CliError, MeError, UsageError } from "./errors.js";
 import {
   api,
   askBody,
@@ -61,6 +61,10 @@ export const LOGIN_VARS = [
 export const RENEW_EVERY_MS = 60 * 60_000;
 const RENEW_MARGIN_MS = 5 * 60_000;
 const RENEW_FLOOR_MS = 60_000;
+/** How long exec waits after a renewal that failed for a reason that can pass, plus a random part of
+ *  the spread, so seats started together do not ask together. */
+export const RENEW_RETRY_MS = 5 * 60_000;
+export const RENEW_RETRY_SPREAD_MS = 60_000;
 
 type Credential =
   | { authKind: "claude_setup_token"; setupToken: string }
@@ -146,6 +150,22 @@ export function nextRenewDelay(credential: Credential | undefined, nowMs: number
   return Math.max(RENEW_FLOOR_MS, Math.min(RENEW_EVERY_MS, access - nowMs - RENEW_MARGIN_MS));
 }
 
+/** Whether a failed renewal can pass by itself: the cloud or the login service was not reached, did
+ *  not finish its answer, or answered 429 or 5xx. Everything else, a refusal above all, is final. */
+export function canPass(err: unknown): boolean {
+  if (err instanceof MeError) return err.kind !== "http";
+  if (!(err instanceof CliError)) return false;
+  if (err.status !== undefined) return err.status === 429 || err.status >= 500;
+  return err.code === "network" || err.code === "shape";
+}
+
+/** The delay before a failed renewal is tried again: what the server asked for when that is longer,
+ *  never more than the hour after which exec would ask anyway. */
+export function retryDelay(err: unknown, random = Math.random()): number {
+  const asked = err instanceof CliError ? (err.retryAfterMs ?? 0) : 0;
+  return Math.min(RENEW_EVERY_MS, Math.max(RENEW_RETRY_MS, asked) + random * RENEW_RETRY_SPREAD_MS);
+}
+
 interface Obtained {
   /** True when this call took a new hold rather than renewing one the state already held. */
   fresh: boolean;
@@ -214,6 +234,12 @@ async function obtain(
   const issued = res.body as Held;
   if (issued.credential === undefined)
     throw new CliError(`seat ${verb}: the cloud returned a hold with no credential`, "seat-no-credential");
+  // The running command keeps the login it started with, so a renewal that answers with another
+  // account is given back and changes nothing here.
+  if (opts.renewHeld !== undefined && state !== null && issued.accountSlot !== state.accountSlot) {
+    await releaseQuietly({ fresh: true, client, path, sessionId, provider: issued.provider, held: issued, label: null }, quiet(ctx));
+    throw new CliError("the cloud offered another account", "seat-account-changed");
+  }
   const label = await labelForSlot(client, issued.accountSlot);
   const got: Obtained = { fresh: !same, client, path, sessionId, provider: issued.provider, held: issued, label };
   try {
@@ -287,34 +313,45 @@ export async function execWithCredential(args: ParsedArgs, ctx: Ctx, command: st
   Object.assign(env, delivered.env, { CATALYST_SEAT_SESSION: got.sessionId });
 
   // Renew while the command runs, so a long session keeps its hold and a Codex home keeps a live
-  // access token. A failed renewal is reported once; the command keeps the credential it has.
+  // access token. A failure that can pass is tried again until it does; a final one ends the
+  // renewals. The command keeps the credential it has either way. The terminal may be showing the
+  // command's own screen, so only the start and the end of a failing stretch are reported.
   let timer: ReturnType<typeof setTimeout> | undefined;
-  let warned = false;
+  let retrying = false;
   let stopped = false;
-  const schedule = (credential: Credential | undefined) => {
-    timer = setTimeout(() => void renewNow(), nextRenewDelay(credential, ctx.now().getTime()));
+  const schedule = (delayMs: number) => {
+    timer = setTimeout(() => void renewNow(), delayMs);
     timer.unref?.();
   };
   const renewNow = async () => {
+    const said: string[] = [];
     try {
-      const again = await obtain("exec", args, quiet(ctx), { renewHeld: got.sessionId });
+      const again = await obtain("exec", args, quiet(ctx, said), { renewHeld: got.sessionId });
       // The command exited while this renewal was in flight: change nothing after it.
       if (stopped) return;
-      if (typeof again === "number") throw new Error("refused");
+      if (typeof again === "number") throw new CliError(said.at(-1) ?? "refused", "seat-renew-refused");
       got.held = again.held;
       const next = credentialEnv(again.held.credential!, codexHome);
       if (next.authJson !== undefined) writeCodexHome(codexHome!, next.authJson);
-      schedule(again.held.credential);
-    } catch {
+      if (retrying) ctx.stderr(`seat exec: the hold is renewed again; it ends ${when(got.held.expiresAtMs, ctx)}`);
+      retrying = false;
+      schedule(nextRenewDelay(again.held.credential, ctx.now().getTime()));
+    } catch (err) {
       if (stopped) return;
-      if (!warned)
-        ctx.stderr(
-          `seat exec: the hold could not be renewed; it ends ${when(got.held.expiresAtMs, ctx)} unless catalyst seat renew succeeds`,
-        );
-      warned = true;
+      const why = err instanceof Error ? err.message : String(err);
+      const ends = when(got.held.expiresAtMs, ctx);
+      if (canPass(err)) {
+        if (!retrying) ctx.stderr(`seat exec: the hold could not be renewed yet (${why}); trying again about every 5 minutes; it ends ${ends}`);
+        retrying = true;
+        schedule(retryDelay(err));
+        return;
+      }
+      ctx.stderr(
+        `seat exec: the hold could not be renewed and is not tried again (${why}); the command keeps running, and the hold ends ${ends} unless catalyst seat renew succeeds`,
+      );
     }
   };
-  schedule(got.held.credential);
+  schedule(nextRenewDelay(got.held.credential, ctx.now().getTime()));
   try {
     return await seatChild.run(cmd, argv, env);
   } finally {
@@ -383,8 +420,9 @@ export async function credentialFile(args: ParsedArgs, ctx: Ctx): Promise<number
   return 0;
 }
 
-function quiet(ctx: Ctx): Ctx {
-  return { ...ctx, stdout: () => {}, stderr: () => {} };
+/** The same context with nothing printed; what it would have said on stderr is kept in `said`. */
+function quiet(ctx: Ctx, said: string[] = []): Ctx {
+  return { ...ctx, stdout: () => {}, stderr: (line) => void said.push(line) };
 }
 
 /** Forget the session only if the state still records the hold just released: a newer hold saved to

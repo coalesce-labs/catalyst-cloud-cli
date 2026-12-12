@@ -402,6 +402,20 @@ describe("bearerFor — the silent refresh", () => {
     expect(server.oauth.refreshCount).toBe(3); // two 503s then success
     expect(server.oauth.issuedAccessTokens.has(token)).toBe(true);
   });
+
+  it("carries the status of a login service that stayed down, so a long command knows it can pass", async () => {
+    server.oauth.refreshFailStatus = 503;
+    server.oauth.refreshFailTimes = 99;
+    const cfg = oauthConfig({ expiresAt: new Date(FIXED_NOW.getTime() + 30_000).toISOString() });
+    const { sleep } = fakeSleep();
+    const err = (await bearerFor(ctx, cfg, { sleep }).catch((e: unknown) => e)) as CliError;
+    expect([err.code, err.status, err.exitCode]).toEqual(["session-refresh-failed", 503, 2]);
+    const discovery = async (status: number) =>
+      (await fetchDiscovery({ ...ctx, fetch: async () => new Response("", { status }) }, server.url, { cache: false }).catch((e: unknown) => e)) as CliError;
+    expect((await discovery(502)).status).toBe(502);
+    // A 404 here means no login service, never the caller's own route missing.
+    expect((await discovery(404)).status).toBeUndefined();
+  });
 });
 
 describe("authStrategyFor", () => {

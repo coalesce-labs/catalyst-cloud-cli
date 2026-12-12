@@ -150,6 +150,9 @@ export async function fetchDiscovery(
     throw new CliError(
       `could not read the login discovery document (${res.status}) at ${url} — is this a Catalyst Cloud origin?`,
       "discovery-failed",
+      2,
+      // Only a status that can pass by itself: a 404 here is not the caller's own route missing.
+      res.status === 429 || res.status >= 500 ? res.status : undefined,
     );
   }
   const doc = (await parseJson(res, url)) as unknown;
@@ -674,6 +677,8 @@ async function refreshAndPersist(
   throw new CliError(
     `could not refresh your login after ${REFRESH_MAX_ATTEMPTS} attempts (last status ${lastStatus}) — your tokens are unchanged; try again`,
     "session-refresh-failed",
+    2,
+    lastStatus,
   );
 }
 
