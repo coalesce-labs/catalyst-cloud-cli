@@ -315,19 +315,18 @@ export async function execWithCredential(args: ParsedArgs, ctx: Ctx, command: st
     }
   };
   schedule(got.held.credential);
-  let code: number;
   try {
-    code = await seatChild.run(cmd, argv, env);
+    return await seatChild.run(cmd, argv, env);
   } finally {
     stopped = true;
     if (timer !== undefined) clearTimeout(timer);
+    // --release gives the hold back however the command ended, a command that could not start
+    // included. The brokered access token goes with the hold: nothing stays readable at rest.
+    if (flagBool(args, "release")) {
+      if (delivered.authJson !== undefined) rmSync(join(codexHome!, "auth.json"), { force: true });
+      await releaseQuietly(got, ctx);
+    }
   }
-  if (flagBool(args, "release")) {
-    // The brokered access token goes with the hold: nothing stays readable at rest.
-    if (delivered.authJson !== undefined) rmSync(join(codexHome!, "auth.json"), { force: true });
-    await releaseQuietly(got, ctx);
-  }
-  return code;
 }
 
 /** `seat credential-file --out PATH [checkout flags]`: the credential in a mode-600 file. A Codex

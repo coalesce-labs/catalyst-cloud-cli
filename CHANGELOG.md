@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.16.55
+
+`catalyst seat` borrows one of your workspace's coding accounts for work on this machine, so a coding agent here can run on that account without anyone logging in to it. Name a provider with `--provider <provider>`, and one of its accounts with `--account <label>`, or let Catalyst suggest an account for the work with `--size big|med` or `--stage <stage>` together with `--harness claude,codex,opencode`.
+
+- `catalyst seat preview` says which account a checkout would get, or why it would be refused, and takes nothing.
+- `catalyst seat checkout` holds an account for this machine's session. A hold lasts four hours unless it is renewed, so a forgotten one ends on its own.
+- `catalyst seat status` shows this session's hold and when it ends, and marks a hold that ends within 30 minutes. `catalyst seat status --all` lists every hold of yours. `catalyst seat renew` extends a hold, and `catalyst seat release` gives it back.
+- `catalyst seat exec -- <command>` holds an account, runs the command with that account's login in its environment only, renews the hold while the command runs, and keeps the hold when the command exits so the next `exec` reuses it. Add `--release` to give it back when the command exits, or when it cannot start. For a Codex account, pass `--codex-home <directory>`: the login goes into that directory, never into your own Codex folder, and `--release` removes it again.
+- `catalyst seat credential-file --out <path>` writes the login to a file only you can read, for a launcher that reads it from there.
+- A state file of `catalyst seat` that cannot be read is never overwritten, because it may record a live hold. `catalyst seat status --all` and `catalyst seat release --session-id <id>` still work past it.
+
+`seat exec` and `seat credential-file` never print the login. `seat checkout` and `seat renew` print it only when you pass `--print-credential`. On a Catalyst Cloud that does not offer these commands yet, they stop with an error and hold nothing.
+
 ## 0.16.54
 
 `catalyst write edit <ticket>` changes an existing ticket. Like `write comment` and `write create`, the change is made by the Catalyst app. Give at least one of `--description <text>` (or `--stdin` to read the description from standard input), `--priority <0-4>` (0 none, 1 urgent, 2 high, 3 medium, 4 low), `--project <name or id>`, `--milestone <name or id>` and `--cycle current` or `--cycle <id>`. A blank value, a priority outside 0 to 4, or `--description` together with `--stdin` is refused before anything is sent.
