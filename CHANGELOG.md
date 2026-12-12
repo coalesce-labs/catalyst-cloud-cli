@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.16.56
+
+`catalyst seat preview` now answers when you ask for a suggested account, with `--size` or `--stage` and `--harness` and no `--provider`. In 0.16.55 that form always ended with an error, although the notes below say it works; `seat checkout` and `seat exec` were not affected. Catalyst draws a suggested account by chance, so the preview lists every account in the draw, the likeliest first, with each one's chance. With `--json`, the list is in `candidates`. When no account can be used, it says why and exits 2.
+
+`--harness` names the program you will run, not the provider of the account. `--harness claude` can suggest an account of any provider that Claude Code can run on. Pass `--provider claude` when you want a Claude account.
+
+`catalyst seat exec` now keeps a long session's hold through a short outage. When a renewal fails because Catalyst Cloud cannot be reached, is busy or answers with a server error, it tries again about every 5 minutes, or later when the server asks for that, until the renewal works. Before, one failed renewal was the last one, so the hold ended within four hours while your command kept running. A clear refusal, such as a hold you released or a login that is no longer accepted, ends the renewals. It prints one line when the retries start and one when they end. The command keeps running on its account either way, and a renewal never moves it to another account.
+
+- `catalyst seat exec --release` gives the account back even when the Codex login file cannot be removed, and names the file so you can remove it.
+- `catalyst seat exec` exits with the usual code when a signal ends the command, for example 139 for a segmentation fault instead of 128.
+
 ## 0.16.55
 
 `catalyst seat` borrows one of your workspace's coding accounts for work on this machine, so a coding agent here can run on that account without anyone logging in to it. Name a provider with `--provider <provider>`, and one of its accounts with `--account <label>`, or let Catalyst suggest an account for the work with `--size big|med` or `--stage <stage>` together with `--harness claude,codex,opencode`.
