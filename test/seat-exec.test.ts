@@ -408,7 +408,7 @@ describe("seat exec", () => {
       for (const post of posts.slice(1)) expect(post).toEqual({ sessionId: posts[0]!.sessionId, provider: "claude", accountSlot: "slot-b" });
       // One line when the failing stretch starts and one when it ends, not one per try.
       expect(said).toHaveLength(2);
-      expect(said[0]).toMatch(/could not be renewed yet \(could not reach .*fetch failed\); trying again about every 5 minutes; it ends 2026-12-12T02:00/);
+      expect(said[0]).toMatch(/could not be renewed yet \(could not reach .*fetch failed\); the next try is in 6 minutes; it ends 2026-12-12T02:00/);
       expect(said[1]).toMatch(/the hold is renewed again; it ends 2026-12-12T03:00/);
       expect(JSON.parse(readFileSync(seatStatePath(parseArgs(["seat", "status"]), ctx), "utf8")).expiresAtMs).toBe(ENDS + 3_600_000);
     }
@@ -454,6 +454,7 @@ describe("seat exec", () => {
       [RENEW_EVERY_MS, 20 * 60_000, 30_000],
     );
     expect(limited.asked).toEqual([2, 2, 3]);
+    expect(limited.said[0]).toMatch(/the next try is in 21 minutes/);
     const busy = await longRun(
       ["--provider", "claude"],
       [issued(), answer(503, {}, { "retry-after": "9999999" }), issued({ outcome: "renewed" })],
@@ -511,9 +512,106 @@ describe("seat exec", () => {
     }
   });
 
+  test("a renewal never follows the state to another account under the same session: it asks for nothing and releases only its own hold", async () => {
+    // The command checks out another account with the session id exec gave it, into the same state.
+    for (const moved of [
+      { accountSlot: "slot-d", holdId: "hold-d" },
+      { provider: "openai", accountSlot: "slot-c", holdId: "hold-d" },
+    ]) {
+      const { ctx, calls } = seatCtx({
+        [`POST ${CHECKOUT}`]: (call) => {
+          const slot = (call.body as { accountSlot?: string }).accountSlot ?? "slot-c";
+          return issued({
+            provider: "codex", credentialProvider: "codex", accountSlot: slot, holdId: slot === "slot-c" ? "hold-c" : "hold-d",
+            credential: { provider: "codex", authKind: "codex_auth_json", authJson: JSON.stringify({ login: slot }) },
+          })();
+        },
+        "POST /api/v1/agent/credential-release": () => Response.json({ outcome: "released", accountSlot: "slot-c", holdId: "hold-c" }),
+        "GET /api/v1/coding-accounts": accounts,
+      });
+      const home = join(ctx.home, "codex-home");
+      const state = seatStatePath(parseArgs(["seat", "status"]), ctx);
+      let login = "";
+      vi.useFakeTimers();
+      try {
+        seatChild.run = async (_command, _argv, env) => {
+          seedState(ctx, { sessionId: env.CATALYST_SEAT_SESSION!, provider: "codex", label: "Second", ...moved });
+          await vi.advanceTimersByTimeAsync(3 * RENEW_EVERY_MS);
+          login = readFileSync(join(home, "auth.json"), "utf8");
+          return 0;
+        };
+        expect(await run(ctx, "exec", ["--provider", "codex", "--codex-home", home, "--release"], ["codex"])).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(login).toBe('{"login":"slot-c"}');
+      expect(calls.filter((c) => c.path === CHECKOUT)).toHaveLength(1);
+      expect(calls.filter((c) => c.path.endsWith("credential-release")).map((c) => c.body)).toEqual([{ accountSlot: "slot-c", holdId: "hold-c" }]);
+      // The other checkout's record is left as it is.
+      expect(JSON.parse(readFileSync(state, "utf8"))).toMatchObject(moved);
+      expect(ctx.err.filter((l) => /is not tried again \(this state now holds another account\)/.test(l))).toHaveLength(1);
+    }
+  });
+
+  test("--release waits for a renewal in flight and gives back the hold it returned", async () => {
+    for (const [end, hold] of [[issued({ holdId: "hold-2" }), "hold-2"], [down, "hold-1"]] as const) {
+      const { ctx, calls } = seatCtx({
+        "GET /api/v1/coding-accounts": accounts,
+        "POST /api/v1/agent/credential-release": (call) => Response.json({ outcome: "released", ...(call.body as object) }),
+      });
+      const route = ctx.fetch;
+      let asked = 0;
+      let finish = () => {};
+      ctx.fetch = async (input, init) => {
+        if (!String(input).endsWith(CHECKOUT)) return route(input, init);
+        if (++asked === 1) return issued()();
+        await new Promise<void>((go) => (finish = go));
+        return end();
+      };
+      vi.useFakeTimers();
+      try {
+        seatChild.run = async () => {
+          await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS);
+          return 5;
+        };
+        const done = run(ctx, "exec", ["--provider", "claude", "--release"], ["claude"]);
+        await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS + 1000);
+        const releases = () => calls.filter((c) => c.path.endsWith("credential-release")).map((c) => c.body);
+        expect(asked).toBe(2);
+        expect(releases()).toEqual([]);
+        finish();
+        expect(await done).toBe(5);
+        expect(releases()).toEqual([{ accountSlot: "slot-b", holdId: hold }]);
+        expect(existsSync(seatStatePath(parseArgs(["seat", "status"]), ctx))).toBe(false);
+        expect(printed(ctx)).not.toMatch(/could not be renewed/);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
+  test("a hold on another account that cannot be given back is named", async () => {
+    const { ctx } = seatCtx({ "GET /api/v1/coding-accounts": accounts, "POST /api/v1/agent/credential-release": answer(503, {}) });
+    const route = ctx.fetch;
+    let asked = 0;
+    ctx.fetch = async (input, init) =>
+      !String(input).endsWith(CHECKOUT) ? route(input, init) : ++asked === 1 ? issued()() : issued({ accountSlot: "slot-z", holdId: "hold-z" })();
+    vi.useFakeTimers();
+    try {
+      seatChild.run = async () => {
+        await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS);
+        return 0;
+      };
+      expect(await run(ctx, "exec", ["--provider", "claude"], ["claude"])).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(printed(ctx)).toMatch(/the cloud offered another account, and its hold hold-z could not be given back; it lapses 2026-12-12T02:00/);
+  });
+
   test("only an unreached cloud, a cut-off answer, a 429 and a 5xx can pass by themselves", () => {
     const http = (status: number) => new CliError("x", "http", 2, status);
-    expect([new MeError("x", "network"), new MeError("x", "shape"), new CliError("x", "network"), http(429), http(500), http(503)].map(canPass)).toEqual(Array(6).fill(true));
+    expect([new MeError("x", "network"), new MeError("x", "shape"), new CliError("x", "network"), new CliError("x", "shape"), http(429), http(500), http(503)].map(canPass)).toEqual(Array(7).fill(true));
     expect(
       [http(400), http(401), http(403), http(404), http(499), new CliError("x", "session-expired"), new CliError("x", "seat-state-moved"), new MeError("x", "http", 500), new Error("x"), "x"].map(canPass),
     ).toEqual(Array(10).fill(false));
