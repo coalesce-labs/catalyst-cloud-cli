@@ -543,5 +543,5 @@ describe("seat renew and release", () => {
 
 test("an unknown seat action prints the usage", async () => {
   const { ctx } = seatCtx({});
-  await expect(cmdSeat(parseArgs(["seat", "exec"]), ctx)).rejects.toThrow(/seat <checkout/);
+  await expect(cmdSeat(parseArgs(["seat", "launch"]), ctx)).rejects.toThrow(/seat <checkout/);
 });
