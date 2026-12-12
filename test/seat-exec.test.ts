@@ -186,6 +186,25 @@ describe("seat exec", () => {
     expect(calls.some((c) => c.path === "/api/v1/agent/credential-release")).toBe(true);
   });
 
+  test("--release gives the hold and the Codex auth.json back when the command cannot start", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({
+        provider: "codex",
+        accountSlot: "slot-c",
+        credential: { provider: "codex", authKind: "codex_auth_json", authJson: JSON.stringify({ tokens: { access_token: SECRET } }), generation: 1 },
+      }),
+      "POST /api/v1/agent/credential-release": released,
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const home = join(ctx.home, "codex-nostart");
+    // The real seam: spawning a command that does not exist rejects with seat-exec-start.
+    await expect(
+      run(ctx, "exec", ["--provider", "codex", "--codex-home", home, "--release"], [join(ctx.home, "no-such-command")]),
+    ).rejects.toThrow(/could not start/);
+    expect(existsSync(join(home, "auth.json"))).toBe(false);
+    expect(calls.filter((c) => c.path === "/api/v1/agent/credential-release")).toHaveLength(1);
+  });
+
   test("a Codex ask without --codex-home is refused before any request, and nothing runs", async () => {
     const { ctx, calls } = seatCtx({ "POST /api/v1/agent/credential-checkout": issued() });
     fakeChild(0);
