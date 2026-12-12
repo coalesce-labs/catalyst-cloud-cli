@@ -492,6 +492,34 @@ describe("seat exec", () => {
     expect(retryAfterMs(new Headers())).toBeUndefined();
   });
 
+  test("--release gives the hold back even when the Codex login file cannot be removed, and says so", async () => {
+    const { ctx, calls } = seatCtx({
+      "POST /api/v1/agent/credential-checkout": issued({
+        provider: "codex", credentialProvider: "codex", accountSlot: "slot-c",
+        credential: { provider: "codex", authKind: "codex_auth_json", authJson: '{"tokens":"codex-secret"}' },
+      }),
+      "POST /api/v1/agent/credential-release": () => Response.json({ outcome: "released", accountSlot: "slot-c", holdId: "hold-1" }),
+      "GET /api/v1/coding-accounts": accounts,
+    });
+    const home = join(ctx.home, "codex-home");
+    const auth = join(home, "auth.json");
+    seatChild.run = async () => {
+      // A directory in the file's place makes the removal throw.
+      rmSync(auth);
+      mkdirSync(join(auth, "kept"), { recursive: true });
+      return 3;
+    };
+    expect(await run(ctx, "exec", ["--provider", "codex", "--codex-home", home, "--release"], ["codex"])).toBe(3);
+    expect(calls.filter((c) => c.path.endsWith("credential-release")).map((c) => c.body)).toEqual([{ accountSlot: "slot-c", holdId: "hold-1" }]);
+    expect(printed(ctx)).toMatch(/could not remove .*auth\.json \(\w+\); it holds a login/);
+    expect(printed(ctx)).not.toContain("codex-secret");
+  });
+
+  test("a command ended by a signal exits with the shell's code for it", async () => {
+    for (const [signal, code] of [["SEGV", 139], ["KILL", 137], ["TERM", 143], ["ABRT", 134]] as const)
+      expect(await seatChild.run("/bin/sh", ["-c", `kill -${signal} $$`], {}), signal).toBe(code);
+  });
+
   test("a renewal after the session left the state takes no fresh hold", async () => {
     const { ctx, calls } = seatCtx({
       "POST /api/v1/agent/credential-checkout": issued(),

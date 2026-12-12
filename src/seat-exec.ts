@@ -13,6 +13,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { constants } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { flagBool, flagString, type ParsedArgs } from "./args.js";
 import type { Ctx } from "./config.js";
@@ -91,14 +92,10 @@ export const seatChild = {
       });
       child.on("exit", (code, signal) => {
         off();
-        done(code ?? (signal ? 128 + (signalNumber(signal) ?? 0) : 1));
+        done(code ?? (signal ? 128 + (constants.signals[signal] ?? 0) : 1));
       });
     }),
 };
-
-function signalNumber(signal: NodeJS.Signals): number | undefined {
-  return ({ SIGHUP: 1, SIGINT: 2, SIGKILL: 9, SIGTERM: 15 } as Record<string, number>)[signal];
-}
 
 /** Write `content` at `path`, mode 600 from its first byte, replacing the old file in one rename. */
 export function writePrivateFile(path: string, content: string): void {
@@ -360,7 +357,13 @@ export async function execWithCredential(args: ParsedArgs, ctx: Ctx, command: st
     // --release gives the hold back however the command ended, a command that could not start
     // included. The brokered access token goes with the hold: nothing stays readable at rest.
     if (flagBool(args, "release")) {
-      if (delivered.authJson !== undefined) rmSync(join(codexHome!, "auth.json"), { force: true });
+      const authPath = delivered.authJson === undefined ? undefined : join(codexHome!, "auth.json");
+      try {
+        if (authPath !== undefined) rmSync(authPath, { force: true });
+      } catch (err) {
+        // The hold is still given back; the file is the person's to remove.
+        ctx.stderr(`seat exec: could not remove ${authPath} (${(err as NodeJS.ErrnoException).code ?? "error"}); it holds a login, so remove it yourself`);
+      }
       await releaseQuietly(got, ctx);
     }
   }
