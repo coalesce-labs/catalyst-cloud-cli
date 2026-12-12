@@ -614,6 +614,36 @@ export async function refreshSessionIfShort(
   }
 }
 
+/** How long a refused refresh waits for another process to finish saving the login it refreshed. */
+const ROTATION_WAITS_MS = [0, 500, 1_500];
+
+/**
+ * The saved login, when another process on this machine refreshed it first. A refresh token may work
+ * only once, and several commands can share one login, so `invalid_grant` for a token that is no
+ * longer the saved one means this process lost that race, not that the login ended. Null when the
+ * saved login is the one just refused, belongs to another sign-in, or has itself expired.
+ */
+async function rotatedElsewhere(
+  ctx: Ctx,
+  used: OauthAuth,
+  sleep: (ms: number) => Promise<void>,
+): Promise<OauthAuth | null> {
+  for (const waitMs of ROTATION_WAITS_MS) {
+    if (waitMs > 0) await sleep(waitMs);
+    let saved: OauthAuth | undefined;
+    try {
+      saved = loadConfig(ctx.home)?.auth;
+    } catch {
+      return null;
+    }
+    if (saved === undefined || saved.sessionId !== used.sessionId) return null;
+    if (saved.refreshToken === used.refreshToken) continue;
+    const left = Date.parse(saved.expiresAt) - ctx.now().getTime();
+    return left > REFRESH_SKEW_MS ? saved : null;
+  }
+  return null;
+}
+
 async function refreshAndPersist(
   ctx: Ctx,
   cfg: CustomerConfig,
@@ -660,6 +690,11 @@ async function refreshAndPersist(
     lastStatus = res.status;
     const err = await oauthError(res, discovery.tokenUrl);
     if (err === "invalid_grant") {
+      const other = await rotatedElsewhere(ctx, current, sleep);
+      if (other !== null) {
+        cfg.auth = other;
+        return other;
+      }
       // revocation or > inactivity window — the ONLY session-expired case; NOT routine expiry.
       throw new CliError(
         "your login expired or was revoked — run: catalyst login",

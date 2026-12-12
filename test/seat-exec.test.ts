@@ -3,7 +3,9 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { parseArgs } from "../src/args";
 import { cmdSeat, seatStatePath, type SeatState } from "../src/seat";
+import { writeConfig, type CustomerConfig } from "../src/config";
 import { CliError, MeError } from "../src/errors";
+import { resetDiscoveryCache } from "../src/oauth";
 import { canPass, nextRenewDelay, RENEW_EVERY_MS, RENEW_RETRY_MS, RENEW_RETRY_SPREAD_MS, retryDelay, seatChild } from "../src/seat-exec";
 import { retryAfterMs } from "../src/transport";
 import { makeCtx, tempHome, type TestCtx } from "./helpers";
@@ -588,6 +590,51 @@ describe("seat exec", () => {
         vi.useRealTimers();
       }
     }
+  });
+
+  test("two seats on one saved login: the one whose refresh loses the race goes on renewing", async () => {
+    const { ctx, calls } = seatCtx({ [`POST ${CHECKOUT}`]: issued(), "GET /api/v1/coding-accounts": accounts });
+    let now = NOW;
+    ctx.now = () => new Date(now);
+    const login = (n: number) => ({
+      baseUrl: "https://cloud.example.test", account: "acct", slug: "acct", name: "Acct", permissions: null, principal: "user",
+      joinedAt: new Date(NOW).toISOString(), lastSkillBundleVersion: null,
+      auth: { kind: "oauth", accessToken: `at-${n}`, refreshToken: `rt-${n}`, sessionId: "login-1", expiresAt: new Date(now + 5 * 60_000).toISOString() },
+    }) as unknown as CustomerConfig;
+    writeConfig(ctx.home, login(1));
+    const route = ctx.fetch;
+    let refused = 0;
+    let seat = 1;
+    ctx.fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/cli"))
+        return Response.json({ clientId: "c", issuer: "i", deviceAuthorizationUrl: "https://login.test/d", tokenUrl: "https://login.test/t", jwksUrl: "https://login.test/j" });
+      if (url === "https://login.test/t") {
+        // Each refresh token works once, and the other seat always used this one a moment before.
+        refused++;
+        setTimeout(() => writeConfig(ctx.home, login(++seat)), 300);
+        return Response.json({ error: "invalid_grant" }, { status: 400 });
+      }
+      return route(input, init);
+    };
+    vi.useFakeTimers();
+    try {
+      seatChild.run = async () => {
+        for (let hour = 0; hour < 3; hour++) {
+          now += RENEW_EVERY_MS;
+          await vi.advanceTimersByTimeAsync(RENEW_EVERY_MS);
+          await vi.advanceTimersByTimeAsync(5_000);
+        }
+        return 0;
+      };
+      expect(await cmdSeat(parseArgs(["seat", "exec", "--provider", "claude", "--", "claude"]), ctx)).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      resetDiscoveryCache();
+    }
+    expect(refused).toBe(3);
+    expect(calls.filter((c) => c.path === CHECKOUT)).toHaveLength(4);
+    expect(ctx.err.slice(1)).toEqual([]);
   });
 
   test("a hold on another account that cannot be given back is named", async () => {

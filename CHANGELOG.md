@@ -10,6 +10,8 @@
 
 - `catalyst seat exec --release` gives the account back even when the Codex login file cannot be removed, and names the file so you can remove it.
 - `catalyst seat exec` exits with the usual code when a signal ends the command, for example 139 for a segmentation fault instead of 128.
+- When several commands on one machine share a login and refresh it at the same moment, the one that comes second uses the refreshed login. Before, it could say that your login had expired while it was still good.
+- `catalyst seat exec --release` waits for a renewal that is still running, and gives back the hold that renewal returned.
 
 ## 0.16.55
 
