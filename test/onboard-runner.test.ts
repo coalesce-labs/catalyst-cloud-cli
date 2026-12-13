@@ -2681,6 +2681,44 @@ describe("CTC-12127: setup on a machine that already runs", () => {
     expect(images(f.dir)).toEqual(OWN);
   });
 
+  test("an outdated answer moves nothing, and says nothing, on a machine that already has this release", async () => {
+    const { f } = await anotherTeam();
+    const env = join(f.dir, ".env");
+    writeFileSync(env, rewriteEnvText(readFileSync(env, "utf8"), PINNED), { mode: 0o600 });
+    f.state.teamOutdated = 1;
+    expect((await run(f)).state).toBe("done");
+    expect(images(f.dir)).toEqual(PINNED);
+    expect(f.messages.join("\n")).not.toContain("cannot serve several teams");
+  });
+
+  const NAMED = {
+    CATALYST_SUPERVISOR_IMAGE: OWN.CATALYST_SUPERVISOR_IMAGE.replace("1".repeat(64), "5".repeat(64)),
+    CATALYST_WATCHDOG_IMAGE: OWN.CATALYST_WATCHDOG_IMAGE.replace("2".repeat(64), "6".repeat(64)),
+  };
+  test.each([
+    ["both", NAMED, NAMED],
+    ["only the watchdog", { CATALYST_WATCHDOG_IMAGE: NAMED.CATALYST_WATCHDOG_IMAGE },
+      { ...NAMED, CATALYST_SUPERVISOR_IMAGE: PINNED.CATALYST_SUPERVISOR_IMAGE }],
+  ])("an outdated answer never replaces an image named in this run: %s", async (_name, named, want) => {
+    const { f } = await anotherTeam();
+    for (const ref of Object.values(named)) f.engine.images.set(ref, "arm64");
+    Object.assign(f.ctx.env, named);
+    f.state.teamOutdated = 1;
+    expect((await run(f)).state).toBe("done");
+    expect(images(f.dir)).toEqual({ ...OWN, ...want });
+    expect(f.messages.join("\n")).not.toContain(KEPT);
+  });
+
+  test("a watchdog that alone differs is named as kept, before setup finishes", async () => {
+    const { f } = await anotherTeam();
+    const env = join(f.dir, ".env");
+    writeFileSync(env, rewriteEnvText(readFileSync(env, "utf8"),
+      { CATALYST_SUPERVISOR_IMAGE: PINNED.CATALYST_SUPERVISOR_IMAGE }), { mode: 0o600 });
+    f.engine.upError = "fixture";
+    expect((await run(f)).state).toBe("failed");
+    expect(f.messages.filter((line) => line.includes(KEPT))).toHaveLength(1);
+  });
+
   test("images named in this run still win over the saved ones", async () => {
     const { f } = await anotherTeam();
     Object.assign(f.ctx.env, PINNED);
@@ -2690,6 +2728,7 @@ describe("CTC-12127: setup on a machine that already runs", () => {
   });
 
   test.each(["", "ghcr.io/coalesce-labs/catalyst-deadline-watchdog:latest",
+    "ghcr.io/coalesce-labs/catalyst-deadline-watchdog@sha256:short",
     `ghcr.io/another-publisher/watchdog@sha256:${"4".repeat(64)}`,
   ])("a saved watchdog that is not a pinned Catalyst image (%j) is replaced, as before", async (value) => {
     const { f } = await anotherTeam();
