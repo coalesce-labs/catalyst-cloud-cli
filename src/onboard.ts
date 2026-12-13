@@ -523,6 +523,8 @@ function normalizeStep(value: unknown, fallbackAt: string): OnboardStep | null {
     "diskDetail",
     "sampleDir",
     "sampleFile",
+    // CTC-12227: the number of teams the cloud's refusal named. Without it setup never prints one.
+    "teamLimit",
   ] as const) {
     const item = evidence?.[key];
     if (

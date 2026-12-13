@@ -248,8 +248,6 @@ const REASONS: Record<string, string> = {
     "This runner is enrolled for another Linear team, and Catalyst could not add the selected team to it. Keep using that team, or ask your administrator to revoke the old enrollment before setting up this machine for the selected team.",
   runner_team_not_added:
     "This runner does not serve the selected Linear team yet. Run catalyst setup --runner to add the team to it.",
-  runner_team_limit:
-    "This runner already serves 16 Linear teams, the most one runner can serve. Set up another machine for the selected team.",
   runner_team_add_failed:
     "Setup could not add the selected Linear team to this runner. Run catalyst setup --runner again to retry.",
   runner_supervisor_outdated:
@@ -712,6 +710,14 @@ export function onboardReasonText(
         ? `: ${failing.split(",").join(", ")}`
         : "";
     return `The runner is enrolled but its readiness checks fail${checks}. Run docker compose -p catalyst-host logs supervisor for the remedy, then run catalyst onboard again.`;
+  }
+  // CTC-12227: the limit is the cloud's and can change, so the number is the one its refusal named.
+  if (reason === "runner_team_limit") {
+    const limit = step.evidence?.teamLimit;
+    const served = typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0
+      ? `${limit} Linear teams, the most one runner can serve`
+      : "the most Linear teams one runner can serve";
+    return `This runner already serves ${served}. Set up another machine for the selected team.`;
   }
   // CTC-5721: a Compose failure, or a paused older project, carries the evidence the adapter recorded.
   if (reason === "runner_compose_paused") {
