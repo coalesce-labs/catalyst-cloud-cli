@@ -686,6 +686,11 @@ const object = (value: unknown): Record<string, unknown> | null =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+/** The limit a `team_limit` refusal names, as in "A runner serves at most 64 teams.", or null. */
+const teamLimitFrom = (message: unknown): number | null => {
+  const named = typeof message === "string" ? /\bat most (\d{1,4}) teams\b/.exec(message) : null;
+  return named ? Number(named[1]) : null;
+};
 const waiting = (
   reason: string,
   evidence?: OnboardStep["evidence"],
@@ -1124,7 +1129,10 @@ export function onboardRunnerAdapter(input: OnboardRunnerInput = {},
         return true;
       if (status === 404 && body?.error !== "unknown_host") return waiting("runner_enrolled_for_other_team", evidence);
       if (status === 401 || status === 403) return waiting("runner_identity_unverified", evidence);
-      if (body?.error === "team_limit") return waiting("runner_team_limit", evidence);
+      if (body?.error === "team_limit") {
+        const teamLimit = teamLimitFrom(body.message);
+        return waiting("runner_team_limit", { ...evidence, ...(teamLimit === null ? {} : { teamLimit }) });
+      }
       if (body?.error !== "supervisor_outdated") return waiting("runner_team_add_failed", evidence);
       if (!retry) return "deferred";
       if (attempt >= Math.max(1, Math.ceil(waitMs / pollMs)) || signal?.aborted)

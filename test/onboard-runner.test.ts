@@ -255,6 +255,7 @@ function fixture(
     mints: [] as unknown[],
     // CTC-4455: "absent" answers the add-team route as an older cloud does (404).
     teamRoute: "absent" as "absent" | "ok" | "team_limit",
+    teamLimitMessage: undefined as unknown,
     // How many add-team requests the cloud answers `supervisor_outdated` before accepting.
     teamOutdated: 0,
     teamAdds: [] as unknown[],
@@ -339,7 +340,7 @@ function fixture(
       const host = state.hosts.find((h) => h.hostId === teamAdd[1]);
       if (!host) return Response.json({ ok: false, error: "unknown_host" }, { status: 404 });
       if (state.teamRoute === "team_limit")
-        return Response.json({ ok: false, error: "team_limit" }, { status: 409 });
+        return Response.json({ ok: false, error: "team_limit", message: state.teamLimitMessage }, { status: 409 });
       if (state.teamOutdated > 0) {
         state.teamOutdated--;
         return Response.json({ ok: false, error: "supervisor_outdated" }, { status: 409 });
@@ -1221,6 +1222,29 @@ describe("bringing the host up", () => {
     f.engine.calls.length = 0;
     expect(await run(f)).toMatchObject({ state: "waiting", reason: "runner_team_limit" });
     expect(f.engine.calls).not.toContain("composeUp");
+  });
+
+  // CTC-12227: the cloud's limit moved from 16 to 64, so the sentence carries no number of its own.
+  test.each([
+    ["A runner serves at most 64 teams.", "64 Linear teams, the most one runner can serve"],
+    ["A runner serves at most 16 teams.", "16 Linear teams, the most one runner can serve"],
+    [undefined, "the most Linear teams one runner can serve"],
+    ["This runner is full.", "the most Linear teams one runner can serve"],
+    ["A runner serves at most 0 teams.", "the most Linear teams one runner can serve"],
+    ["A runner serves at most 99999 teams.", "the most Linear teams one runner can serve"],
+    [64, "the most Linear teams one runner can serve"],
+  ])("CTC-12227: a team limit answered as %j is printed as the cloud named it, or not at all", async (message, served) => {
+    const f = fixture({ selected: true });
+    withOrgKey(f);
+    await run(f);
+    f.state.hosts[0]!.team = "B";
+    f.state.teamRoute = "team_limit";
+    f.state.teamLimitMessage = message;
+    const result = await run(f);
+    expect(result).toMatchObject({ state: "waiting", reason: "runner_team_limit" });
+    expect(onboardReasonText({ id: "runner", ...result, state: "waiting" })).toBe(
+      `This runner already serves ${served}. Set up another machine for the selected team.`,
+    );
   });
 
   test("a renamed enrolled machine remains recognized when another team takes its old name",async()=>{
