@@ -1242,7 +1242,11 @@ describe("bringing the host up", () => {
     f.state.teamLimitMessage = message;
     const result = await run(f);
     expect(result).toMatchObject({ state: "waiting", reason: "runner_team_limit" });
-    expect(onboardReasonText({ id: "runner", ...result, state: "waiting" })).toBe(
+    // Setup prints the step as the saved record keeps it, and that keeps only the evidence it knows.
+    const path = join(f.dir, "saved-team-limit.json");
+    writeFileSync(path, JSON.stringify({ ...f.journal, steps: [{ id: "runner", ...result, at: now.toISOString() }] }));
+    const saved = readOnboardJournal(path, f.journal.cli)!.steps[0]!;
+    expect(onboardReasonText(saved)).toBe(
       `This runner already serves ${served}. Set up another machine for the selected team.`,
     );
   });
