@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.16.57
+
+`catalyst setup --runner` no longer puts older Catalyst images back on a self-hosted machine that is already set up. Until now, every later run of setup replaced the supervisor and watchdog images with the ones the CLI came with and restarted both, without saying so, even when the machine's updates had already installed newer ones. Now setup keeps the images the machine has, whether you add a team, turn a team's work on, or start a stopped machine. Update the CLI before you run setup on such a machine again.
+
+- When setup cannot tell whether the machine's images or its own are newer, it keeps the machine's and says so. `catalyst runner update` moves a machine to the release Catalyst approved. Running setup again no longer does that.
+- Setup still moves the supervisor and watchdog when you add a team to a machine whose supervisor is too old to serve several teams, and it says that it does.
+- One case is still open. If setup from an older CLI stopped halfway on the machine, the next run can still start the older images. Run `catalyst runner update` afterwards to put the approved release back.
+- Setup keeps log sending as `catalyst runner update` set it up in the machine's `compose.yaml`. Before, it removed the setting and restarted the machine's containers. If you switched log sending off by editing `compose.yaml`, setup switches it on again. To keep it off, put `CATALYST_NODE_LOG_SHIPPING=off` in `~/.local/state/catalyst/runner/.env` before you run setup.
+- When a machine already serves as many teams as it can, setup names the limit your Catalyst Cloud gives. It used to say 16 whatever the limit was.
+
 ## 0.16.56
 
 `catalyst seat preview` now answers when you ask for a suggested account, with `--size` or `--stage` and `--harness` and no `--provider`. In 0.16.55 that form always ended with an error, although the notes below say it works; `seat checkout` and `seat exec` were not affected. Catalyst draws a suggested account by chance, so the preview lists every account in the draw, the likeliest first, with each one's chance. With `--json`, the list is in `candidates`. When no account can be used, it says why and exits 2.
