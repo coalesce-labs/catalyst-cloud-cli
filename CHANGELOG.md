@@ -6,6 +6,7 @@
 
 - When setup cannot tell whether the machine's images or its own are newer, it keeps the machine's and says so. `catalyst runner update` moves a machine to the release Catalyst approved. Running setup again no longer does that.
 - Setup still moves the supervisor and watchdog when you add a team to a machine whose supervisor is too old to serve several teams, and it says that it does.
+- One case is still open. If setup from an older CLI stopped halfway on the machine, the next run can still start the older images. Run `catalyst runner update` afterwards to put the approved release back.
 - Setup keeps the log setting that `catalyst runner update` added to the machine's `compose.yaml`. Before, it removed the setting and restarted the machine's containers.
 - When a machine already serves as many teams as it can, setup names the limit your Catalyst Cloud gives. It used to say 16 whatever the limit was.
 
