@@ -25,6 +25,7 @@ import {
 } from "./onboard-runner-disk.js";
 import { darwinThoughtsInstallAdvice, darwinThoughtsInstallException, darwinThoughtsInstallRefusal, installDarwinThoughtsCustody, type DarwinThoughtsInstallResult } from "./onboard-runner-custody.js";
 import { emitCustodyFailure, type CustodyFailureCase, type CustodyFailureDetails } from "./onboard-runner-telemetry.js";
+import { NODE_LOG_SETTING, readReleaseState, withNodeLogSetting } from "./runner-update.js";
 import { canonicalDarwinThoughtsJson, parseDarwinThoughtsAuthority } from "../vendor/self-host/darwin-thoughts-custody/verifier.mjs";
 import {
   readExistingOnboardJson,
@@ -51,7 +52,8 @@ export const RUNNER_SESSION_NETWORK = "catalyst-session-v1";
  * the runner built from catalyst-cloud caf921a4, the supervisor and watchdog from a4165555, the
  * first supervisor that serves several teams (CTC-4455). A machine set up from these
  * pins then follows newer approved releases itself (`catalyst runner update`, CTC-4646).
- * Explicit environment values override these pins; a saved runner image is preserved. */
+ * Explicit environment values override these pins. A machine that is already set up keeps the images
+ * it has: the host updater may have moved them past these (CTC-12127). */
 export const RUNNER_HOST_IMAGES = {
   supervisor:
     "ghcr.io/coalesce-labs/catalyst-supervisor@sha256:69310962e37ad7f21ccab5c131b0734f106a6b0cc9fb163cb5d8917c9d7a2fc1",
@@ -60,6 +62,23 @@ export const RUNNER_HOST_IMAGES = {
   runner:
     "ghcr.io/coalesce-labs/catalyst-runner@sha256:598fd0ef2675bfd8e0665f70ef4ed8bf30706fba25fa2c39fc0df0801512a423",
 } as const;
+/** The generation of the release above. Move it with the pins. */
+export const RUNNER_HOST_GENERATION = 48;
+/** CTC-12127: the image this machine has saved for `component`, or this release's when it saved none. A
+ * reference with no digest, or from another repository, is not one Catalyst wrote for it. */
+const savedHostImage = (component: "supervisor" | "watchdog", saved: string | undefined): string =>
+  saved !== undefined && IMAGE_REF.test(saved) &&
+  saved.split("@sha256:")[0] === RUNNER_HOST_IMAGES[component].split("@sha256:")[0]
+    ? saved : RUNNER_HOST_IMAGES[component];
+/** This release's Compose file for a machine. The host updater adds a log setting that this release's
+ * file does not have; a machine that has it keeps it, so it is never a reason to restart (CTC-12127). */
+const composeFor = (dir: string): string => {
+  const release = readFileSync(join(packageRoot(), "vendor", "self-host", "compose.yaml"), "utf8");
+  let current: string;
+  try { current = readFileSync(join(dir, "compose.yaml"), "utf8"); }
+  catch { return release; }
+  return NODE_LOG_SETTING.test(current) ? withNodeLogSetting(release) ?? release : release;
+};
 export const IMAGE_REF = /^[a-z0-9][a-z0-9._:/-]{0,255}@sha256:[0-9a-f]{64}$/;
 const HOST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const JOIN_TOKEN = /^[A-Za-z0-9._~+/=-]{16,1024}$/;
@@ -950,8 +969,8 @@ export function onboardRunnerAdapter(input: OnboardRunnerInput = {},
     const cloud=!("reason" in runnerSupport);
     const saved = readEnvFile(join(dir, ".env"));
     const images = {
-      supervisor: ctx.env.CATALYST_SUPERVISOR_IMAGE ?? RUNNER_HOST_IMAGES.supervisor,
-      watchdog: ctx.env.CATALYST_WATCHDOG_IMAGE ?? RUNNER_HOST_IMAGES.watchdog,
+      supervisor: ctx.env.CATALYST_SUPERVISOR_IMAGE ?? savedHostImage("supervisor", saved?.CATALYST_SUPERVISOR_IMAGE),
+      watchdog: ctx.env.CATALYST_WATCHDOG_IMAGE ?? savedHostImage("watchdog", saved?.CATALYST_WATCHDOG_IMAGE),
       runner: ctx.env.CATALYST_RUNNER_IMAGE ?? saved?.CATALYST_RUNNER_IMAGE ?? RUNNER_HOST_IMAGES.runner,
     };
     if (!Object.values(images).every((ref) => IMAGE_REF.test(ref)))
@@ -961,6 +980,21 @@ export function onboardRunnerAdapter(input: OnboardRunnerInput = {},
       ...(installation && installation !== "missing" ? { installedName: installation.hostName,
         installedSupervisorImage: installation.supervisorImage } : {}),
       ...(otherTeamHost ? { otherTeamHost } : {}) };
+  }
+
+  /** The machine's own record says the updater applied this release or a later one. */
+  const atLeastThisRelease = (p: Prepared): boolean =>
+    (readReleaseState(p.dir).generation ?? 0) >= RUNNER_HOST_GENERATION;
+
+  /** CTC-12127: says once that the images kept are not this release's, when nothing shows which are newer. */
+  let keptSaid = false;
+  function sayKeptImages(ctx: Ctx, p: Prepared): void {
+    const differs = (["supervisor", "watchdog"] as const).some((component) =>
+      ctx.env[`CATALYST_${component.toUpperCase()}_IMAGE`] === undefined &&
+      p.images[component] !== RUNNER_HOST_IMAGES[component]);
+    if (keptSaid || !differs || atLeastThisRelease(p)) return;
+    keptSaid = true;
+    input.message?.("Setup kept the Catalyst images this machine already uses. They are not the ones this CLI came with, and setup cannot tell which are newer. To move this machine to the release Catalyst approved, run catalyst runner update.");
   }
 
   async function desiredEnv(
@@ -1212,9 +1246,7 @@ export function onboardRunnerAdapter(input: OnboardRunnerInput = {},
       const running = await engine.composeRunning(p.dir, signal);
       let composeMatches = false;
       try {
-        composeMatches = readFileSync(join(p.dir, "compose.yaml")).equals(
-          readFileSync(join(packageRoot(), "vendor", "self-host", "compose.yaml")),
-        );
+        composeMatches = readFileSync(join(p.dir, "compose.yaml"), "utf8") === composeFor(p.dir);
         if (p.info.vm) composeMatches = composeMatches && readFileSync(join(p.dir, "compose.darwin-thoughts.yaml")).equals(
           readFileSync(join(packageRoot(), "vendor", "self-host", "compose.darwin-thoughts.yaml")),
         );
@@ -1282,6 +1314,7 @@ export function onboardRunnerAdapter(input: OnboardRunnerInput = {},
         if (admission !== true)
           return waiting(admission === false ? "runner_admission_operator" : "runner_admission_unverified", evidence);
       }
+      sayKeptImages(ctx, p);
       input.message?.(
         `This machine runs Catalyst's work as host ${name}, with ${host.capacity} slots free.`,
       );
@@ -1300,10 +1333,23 @@ export function onboardRunnerAdapter(input: OnboardRunnerInput = {},
         if (!exact) return waiting("runner_enrolled_for_other_team", selected);
         if (!serves(exact, p.teamKey)) {
           const added = await addTeam(ctx, p, exact.hostId, false, signal);
-          if (added === "deferred") addTeamTo = exact.hostId;
-          else if (added !== true) return added;
+          if (added === "deferred") {
+            addTeamTo = exact.hostId;
+            // CTC-12127: this release's supervisor is the first that serves several teams, so one that
+            // reported it cannot is older. The cloud gives the same answer for a machine that never
+            // reported, and that one only needs starting.
+            const moved = {
+              supervisor: ctx.env.CATALYST_SUPERVISOR_IMAGE ?? RUNNER_HOST_IMAGES.supervisor,
+              watchdog: ctx.env.CATALYST_WATCHDOG_IMAGE ?? RUNNER_HOST_IMAGES.watchdog,
+            };
+            if (exact.capacity !== null && !atLeastThisRelease(p) && moved.supervisor !== p.images.supervisor) {
+              p.images = { ...p.images, ...moved };
+              input.message?.("This machine's supervisor cannot serve several teams, so setup moves the supervisor and watchdog to the images this CLI came with.");
+            }
+          } else if (added !== true) return added;
         }
       }
+      sayKeptImages(ctx, p);
       let replacingContainers = false;
       try {
         mkdirSync(p.dir, { recursive: true, mode: 0o700 });
@@ -1320,14 +1366,14 @@ export function onboardRunnerAdapter(input: OnboardRunnerInput = {},
         // The canonical compose binds host-native disk samples read-only. A custom sample
         // directory belongs to its operator; only create the install's default directory.
         mkdirSync(join(p.dir, "host-disk"), { recursive: true, mode: 0o755 });
-        const compose = readFileSync(join(packageRoot(), "vendor", "self-host", "compose.yaml"));
-        let current: Buffer | null = null;
+        const compose = composeFor(p.dir);
+        let current: string | null = null;
         try {
-          current = readFileSync(join(p.dir, "compose.yaml"));
+          current = readFileSync(join(p.dir, "compose.yaml"), "utf8");
         } catch {
           /* first run */
         }
-        if (!current?.equals(compose)) {
+        if (current !== compose) {
           replacingContainers = current !== null;
           writeFileSync(join(p.dir, "compose.yaml"), compose, { mode: 0o644 });
         }
