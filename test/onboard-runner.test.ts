@@ -20,12 +20,15 @@ import { writeConfig, type Ctx, type CustomerConfig } from "../src/config.js";
 import {
   dockerRunnerEngine,
   onboardRunnerAdapter,
+  readEnvFile,
+  RUNNER_HOST_GENERATION,
   RUNNER_HOST_IMAGES,
   runnerDefaultHostName,
   type RunnerEngine,
   type RunnerEngineInfo,
 } from "../src/onboard-runner.js";
 import { readOnboardJournal, writeOnboardJournal, type OnboardJournal } from "../src/onboard.js";
+import { readReleaseState, rewriteEnvText, withNodeLogSetting, writeReleaseState } from "../src/runner-update.js";
 import { onboardReasonText } from "../src/onboard-next.js";
 
 const now = new Date("2026-10-02T12:00:00.000Z");
@@ -2549,6 +2552,221 @@ describe("owner-managed preserving replacement through the existing CLI path", (
       );
     },
   );
+});
+
+describe("CTC-12127: setup on a machine that already runs", () => {
+  const OWN = {
+    CATALYST_SUPERVISOR_IMAGE: `ghcr.io/coalesce-labs/catalyst-supervisor@sha256:${"1".repeat(64)}`,
+    CATALYST_WATCHDOG_IMAGE: `ghcr.io/coalesce-labs/catalyst-deadline-watchdog@sha256:${"2".repeat(64)}`,
+    CATALYST_RUNNER_IMAGE: `ghcr.io/coalesce-labs/catalyst-runner@sha256:${"3".repeat(64)}`,
+  };
+  const PINNED = {
+    CATALYST_SUPERVISOR_IMAGE: RUNNER_HOST_IMAGES.supervisor,
+    CATALYST_WATCHDOG_IMAGE: RUNNER_HOST_IMAGES.watchdog,
+    CATALYST_RUNNER_IMAGE: RUNNER_HOST_IMAGES.runner,
+  };
+  const images = (dir: string) => {
+    const saved = readEnvFile(join(dir, ".env"))!;
+    return Object.fromEntries(Object.keys(OWN).map((key) => [key, saved[key]]));
+  };
+  const KEPT = "catalyst runner update";
+  /** A machine set up from this release for team A, then moved to other images and given to team B. */
+  async function installed(generation: number | null = null) {
+    const engine = fakeEngine();
+    for (const ref of [...Object.values(PINNED), ...Object.values(OWN)]) engine.images.set(ref, "arm64");
+    const f = fixture({ selected: true, engine, env: {}, runnerCloud: true });
+    expect((await run(f)).state).toBe("done");
+    const env = join(f.dir, ".env");
+    writeFileSync(env, rewriteEnvText(readFileSync(env, "utf8"), OWN), { mode: 0o600 });
+    if (generation !== null) writeReleaseState(f.dir, { ...readReleaseState(f.dir), generation });
+    const running: { image: string } = { image: OWN.CATALYST_SUPERVISOR_IMAGE };
+    engine.installation = async () => ({ dir: f.dir, hostName: "catalyst-laptop",
+      baseUrl: "https://cloud.example.test", supervisorImage: running.image });
+    const composeUp = engine.composeUp;
+    engine.composeUp = async (...args) => {
+      running.image = readEnvFile(env)!.CATALYST_SUPERVISOR_IMAGE!;
+      return composeUp(...args);
+    };
+    f.state.teamRoute = "ok";
+    f.messages.length = 0;
+    engine.calls.length = 0;
+    return { f, running };
+  }
+  async function anotherTeam(generation: number | null = null) {
+    const x = await installed(generation);
+    x.f.state.hosts[0]!.team = "B";
+    const credential = JSON.parse(x.f.engine.files.get("CATALYST_HOST_CREDENTIAL_FILE")!);
+    credential.enrollment.team = "B";
+    x.f.engine.files.set("CATALYST_HOST_CREDENTIAL_FILE", JSON.stringify(credential));
+    return x;
+  }
+
+  test("adding a team keeps every image the machine has, and says it cannot tell which is newer", async () => {
+    const { f, running } = await anotherTeam();
+    expect(await run(f)).toMatchObject({ state: "done",
+      evidence: { supervisorImage: OWN.CATALYST_SUPERVISOR_IMAGE } });
+    expect(f.state.hosts[0]!.teams).toEqual(["B", "A"]);
+    expect(images(f.dir)).toEqual(OWN);
+    expect(running.image).toBe(OWN.CATALYST_SUPERVISOR_IMAGE);
+    expect(f.messages.filter((line) => line.includes(KEPT))).toHaveLength(1);
+    secretsNowhere(f);
+  });
+
+  test.each([RUNNER_HOST_GENERATION, RUNNER_HOST_GENERATION + 60])(
+    "a machine on approved release %i keeps its images without a word", async (generation) => {
+      const { f } = await anotherTeam(generation);
+      expect((await run(f)).state).toBe("done");
+      expect(images(f.dir)).toEqual(OWN);
+      expect(f.messages.join("\n")).not.toContain(KEPT);
+    });
+
+  test("running setup again for the same team changes and starts nothing", async () => {
+    const { f } = await installed();
+    expect((await run(f)).state).toBe("done");
+    expect(images(f.dir)).toEqual(OWN);
+    expect(f.engine.calls).not.toContain("composeUp");
+    expect(f.messages.filter((line) => line.includes(KEPT))).toHaveLength(1);
+  });
+
+  test.each([null, RUNNER_HOST_GENERATION])(
+    "turning the same team's work on again keeps the images, recorded at %j", async (generation) => {
+      const { f, running } = await installed(generation);
+      f.state.admission = false;
+      expect((await run(f)).state).toBe("done");
+      expect(f.state.admissionWrites).toHaveLength(1);
+      expect(images(f.dir)).toEqual(OWN);
+      expect(running.image).toBe(OWN.CATALYST_SUPERVISOR_IMAGE);
+    });
+
+  test.each([null, RUNNER_HOST_GENERATION])(
+    "a stopped machine starts again on the images it had, recorded at %j", async (generation) => {
+      const { f, running } = await installed(generation);
+      f.engine.running = false;
+      expect((await run(f)).state).toBe("done");
+      expect(f.engine.calls.filter((call) => call === "composeUp")).toHaveLength(1);
+      expect(f.engine.running).toBe(true);
+      expect(images(f.dir)).toEqual(OWN);
+      expect(running.image).toBe(OWN.CATALYST_SUPERVISOR_IMAGE);
+    });
+
+  test.each([null, RUNNER_HOST_GENERATION - 1])(
+    "a supervisor that reports it cannot serve several teams moves to this release, recorded at %j", async (generation) => {
+      const { f, running } = await anotherTeam(generation);
+      f.state.teamOutdated = 1;
+      expect((await run(f)).state).toBe("done");
+      expect(images(f.dir)).toEqual({ ...PINNED, CATALYST_RUNNER_IMAGE: OWN.CATALYST_RUNNER_IMAGE });
+      expect(running.image).toBe(PINNED.CATALYST_SUPERVISOR_IMAGE);
+      expect(f.state.hosts[0]!.teams).toEqual(["B", "A"]);
+      expect(f.messages.join("\n")).toContain("cannot serve several teams");
+      expect(f.messages.join("\n")).not.toContain(KEPT);
+    });
+
+  test("an outdated answer never moves a machine whose record is at this release or later", async () => {
+    const { f } = await anotherTeam(RUNNER_HOST_GENERATION);
+    f.state.teamOutdated = 1;
+    expect((await run(f)).state).toBe("done");
+    expect(images(f.dir)).toEqual(OWN);
+  });
+
+  test("an outdated answer about a machine that never reported starts what it has", async () => {
+    const { f } = await anotherTeam();
+    f.state.hosts[0]!.capability = null;
+    f.state.teamOutdated = 1;
+    const composeUp = f.engine.composeUp;
+    f.engine.composeUp = async (...args) => {
+      f.state.hosts[0]!.capability = f.state.capability;
+      return composeUp(...args);
+    };
+    expect((await run(f)).state).toBe("done");
+    expect(images(f.dir)).toEqual(OWN);
+  });
+
+  test("an outdated answer moves nothing, and says nothing, on a machine that already has this release", async () => {
+    const { f } = await anotherTeam();
+    const env = join(f.dir, ".env");
+    writeFileSync(env, rewriteEnvText(readFileSync(env, "utf8"), PINNED), { mode: 0o600 });
+    f.state.teamOutdated = 1;
+    expect((await run(f)).state).toBe("done");
+    expect(images(f.dir)).toEqual(PINNED);
+    expect(f.messages.join("\n")).not.toContain("cannot serve several teams");
+  });
+
+  const NAMED = {
+    CATALYST_SUPERVISOR_IMAGE: OWN.CATALYST_SUPERVISOR_IMAGE.replace("1".repeat(64), "5".repeat(64)),
+    CATALYST_WATCHDOG_IMAGE: OWN.CATALYST_WATCHDOG_IMAGE.replace("2".repeat(64), "6".repeat(64)),
+  };
+  test.each([
+    ["both", NAMED, NAMED],
+    ["only the watchdog", { CATALYST_WATCHDOG_IMAGE: NAMED.CATALYST_WATCHDOG_IMAGE },
+      { ...NAMED, CATALYST_SUPERVISOR_IMAGE: PINNED.CATALYST_SUPERVISOR_IMAGE }],
+  ])("an outdated answer never replaces an image named in this run: %s", async (_name, named, want) => {
+    const { f } = await anotherTeam();
+    for (const ref of Object.values(named)) f.engine.images.set(ref, "arm64");
+    Object.assign(f.ctx.env, named);
+    f.state.teamOutdated = 1;
+    expect((await run(f)).state).toBe("done");
+    expect(images(f.dir)).toEqual({ ...OWN, ...want });
+    expect(f.messages.join("\n")).not.toContain(KEPT);
+  });
+
+  test("a watchdog that alone differs is named as kept, before setup finishes", async () => {
+    const { f } = await anotherTeam();
+    const env = join(f.dir, ".env");
+    writeFileSync(env, rewriteEnvText(readFileSync(env, "utf8"),
+      { CATALYST_SUPERVISOR_IMAGE: PINNED.CATALYST_SUPERVISOR_IMAGE }), { mode: 0o600 });
+    f.engine.upError = "fixture";
+    expect((await run(f)).state).toBe("failed");
+    expect(f.messages.filter((line) => line.includes(KEPT))).toHaveLength(1);
+  });
+
+  test("images named in this run still win over the saved ones", async () => {
+    const { f } = await anotherTeam();
+    Object.assign(f.ctx.env, PINNED);
+    expect((await run(f)).state).toBe("done");
+    expect(images(f.dir)).toEqual(PINNED);
+    expect(f.messages.join("\n")).not.toContain(KEPT);
+  });
+
+  test.each(["", "ghcr.io/coalesce-labs/catalyst-deadline-watchdog:latest",
+    "ghcr.io/coalesce-labs/catalyst-deadline-watchdog@sha256:short",
+    `ghcr.io/another-publisher/watchdog@sha256:${"4".repeat(64)}`,
+  ])("a saved watchdog that is not a pinned Catalyst image (%j) is replaced, as before", async (value) => {
+    const { f } = await anotherTeam();
+    const env = join(f.dir, ".env");
+    writeFileSync(env, rewriteEnvText(readFileSync(env, "utf8"), { CATALYST_WATCHDOG_IMAGE: value }), { mode: 0o600 });
+    expect((await run(f)).state).toBe("done");
+    expect(images(f.dir)).toEqual({ ...OWN, CATALYST_WATCHDOG_IMAGE: PINNED.CATALYST_WATCHDOG_IMAGE });
+  });
+
+  test("the updater's log setting is not a stale Compose file: nothing is replaced or started", async () => {
+    const { f } = await installed(RUNNER_HOST_GENERATION);
+    const compose = join(f.dir, "compose.yaml");
+    const updated = withNodeLogSetting(readFileSync(compose, "utf8"))!;
+    writeFileSync(compose, updated);
+    expect((await run(f)).state).toBe("done");
+    expect(readFileSync(compose, "utf8")).toBe(updated);
+    expect(f.engine.calls).not.toContain("composeUp");
+  });
+
+  test("a stale Compose file is replaced and started, and keeps the log setting", async () => {
+    const { f } = await installed(RUNNER_HOST_GENERATION);
+    const compose = join(f.dir, "compose.yaml");
+    const updated = withNodeLogSetting(readFileSync(compose, "utf8"))!;
+    writeFileSync(compose, updated + "# an older revision\n");
+    expect((await run(f)).state).toBe("done");
+    expect(readFileSync(compose, "utf8")).toBe(updated);
+    expect(f.engine.calls.filter((call) => call === "composeUp")).toHaveLength(1);
+    expect(images(f.dir)).toEqual(OWN);
+  });
+
+  test("a first install uses this release's images", async () => {
+    const engine = fakeEngine();
+    for (const ref of Object.values(PINNED)) engine.images.set(ref, "arm64");
+    const f = fixture({ selected: true, engine, env: {}, runnerCloud: true });
+    expect((await run(f)).state).toBe("done");
+    expect(images(f.dir)).toEqual(PINNED);
+    expect(f.messages.join("\n")).not.toContain(KEPT);
+  });
 });
 
 describe("installing over an existing catalyst-host project", () => {
